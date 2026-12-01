@@ -2,8 +2,7 @@
 # Collects what is needed to work out why Drover is not working, with
 # passwords hidden, into ~/Desktop/drover-report.txt.
 #
-# Best used like this: set "log = 2" in drover.ini, start Discord (Drover),
-# try to join a voice channel, wait until it fails, then run this.
+# Best used like this: join a voice channel, wait until it fails, then run this.
 
 SUPPORT="$HOME/Library/Application Support/Drover"
 OUT="$HOME/Desktop/drover-report.txt"
@@ -36,6 +35,10 @@ hide() { sed -E 's#(://[^:/@ ]*:)[^ ]*@#\1***@#g'; }
             echo "libdrover can load into it: NO (not re-signed, or Discord updated itself)"
         fi
     done
+
+    echo; echo "== Voice fix service (drover-relay)"
+    if launchctl print system/local.drover.relay >/dev/null 2>&1; then echo "running"; else echo "NOT running"; fi
+    tail -n 60 /Library/Logs/Drover/drover-relay.log 2>&1
 
     echo; echo "== Running Discord processes"
     ps -axww -o pid=,command= | grep -i '[d]iscord' | hide | cut -c1-400

@@ -178,24 +178,14 @@ Use http://host:port or socks5://user:password@host:port."
         fi
     fi
 
-    if [ ! -f "$LIB" ]; then
+    # libdrover only loads into a re-signed Discord. Drover no longer re-signs
+    # on its own: current Discord replaces its app with an updater stub that
+    # stops working once re-signed. The voice fix is drover-relay instead.
+    if [ ! -f "$LIB" ] || ! check_app "$app"; then
         inject=0
-    elif ! check_app "$app"; then
-        # Happens on first use, and again after Discord updates itself.
-        if ask "Discord needs to be re-signed on this Mac before Drover can load into it (the voice fix$( [ -n "$P_AUTH" ] && printf ' and proxy login')).
-
-This removes Discord's own signature: macOS will ask for microphone and camera access again, and Discord may ask for your keychain once. Discord's own app updates can fail afterwards; then download Discord again and start it through Drover." "Proxy only" "Re-sign"; then
-            if ! prepare_app "$app"; then
-                say "Re-signing Discord failed. If macOS asked about \"App Management\", allow Terminal (or Drover) in System Settings > Privacy & Security > App Management and try again."
-                inject=0
-            fi
-        else
-            inject=0
-        fi
     fi
     if [ "$inject" = 0 ] && [ -z "$P_KIND" ]; then
-        say "Direct mode only does the voice fix, which needs the re-signed Discord. Starting Discord normally."
-        open -a "$app"
+        open -a "$app" # Direct mode: drover-relay does the voice fix
         return 0
     fi
 
