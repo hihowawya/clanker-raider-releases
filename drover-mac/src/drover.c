@@ -29,6 +29,7 @@
  *   DROVER_PACKET  optional path of drover-packet.bin, re-read for every new
  *                  voice connection.
  *   DROVER_LOG     optional path of a log file (for troubleshooting).
+ *   DROVER_VERBOSE 1 = also log the first packet of every UDP socket.
  *
  * On Linux the same file builds as an LD_PRELOAD library; the test suite uses
  * that to exercise the logic without a Mac.
@@ -159,6 +160,7 @@ static struct {
 } cfg;
 
 static int log_fd = -1;
+static int verbose;
 static __thread int in_hook;
 
 static void dlog(const char *fmt, ...)
@@ -323,8 +325,16 @@ __attribute__((constructor)) static void drover_init(void)
     if (packet)
         snprintf(cfg.packet_path, sizeof(cfg.packet_path), "%s", packet);
 
+    const char *v = getenv("DROVER_VERBOSE");
+    verbose = v && *v && *v != '0';
+
     cfg.enabled = 1;
-    dlog("libdrover %s loaded; proxy=%s %s:%d auth=%s", DROVER_VERSION,
+#if defined(__APPLE__)
+    const char *prog = getprogname();
+#else
+    const char *prog = program_invocation_short_name;
+#endif
+    dlog("libdrover %s loaded into \"%s\"; proxy=%s %s:%d auth=%s", DROVER_VERSION, prog,
          cfg.kind == PROXY_HTTP ? "http" : cfg.kind == PROXY_SOCKS5 ? "socks5" : "none", cfg.host, cfg.port,
          cfg.has_auth ? "yes" : "no");
 }
@@ -511,6 +521,8 @@ static void udp_first_send(int fd, const struct sockaddr *to, socklen_t tolen, s
 {
     if (!take_fresh(fd, ST_UDP))
         return;
+    if (verbose)
+        dlog("udp: first packet on fd %d is %zu bytes (voice fix acts on %d)", fd, len, DISCOVERY_PACKET_LEN);
     if (len != DISCOVERY_PACKET_LEN || !sock_type_is(fd, SOCK_DGRAM))
         return;
 

@@ -30,8 +30,8 @@ test: $(LIB) build/tclient
 package: $(LIB)
 	rm -rf build/Drover build/Drover-macOS.zip
 	mkdir -p build/Drover
-	cp $(LIB) "Install Drover.command" drover-launch README.md build/Drover/
-	chmod +x "build/Drover/Install Drover.command" build/Drover/drover-launch
+	cp $(LIB) "Install Drover.command" "Drover Diagnostics.command" drover-launch README.md build/Drover/
+	chmod +x "build/Drover/Install Drover.command" "build/Drover/Drover Diagnostics.command" build/Drover/drover-launch
 	cd build && zip -qry Drover-macOS.zip Drover
 
 clean:

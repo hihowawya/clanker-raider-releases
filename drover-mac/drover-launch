@@ -8,7 +8,7 @@
 # Settings live in ~/Library/Application Support/Drover/drover.ini:
 #   [drover]
 #   proxy = socks5://user:pass@127.0.0.1:1080   (http or socks5; empty = Direct mode)
-#   log = 0                                     (1 writes drover.log next to this file)
+#   log = 0                                     (1 writes drover.log next to this file, 2 = more detail)
 # Put an optional drover-packet.bin in the same folder; it is re-read for every
 # new voice connection, like on Windows.
 
@@ -214,7 +214,10 @@ This removes Discord's own signature: macOS will ask for microphone and camera a
     fi
     if [ "$inject" = 1 ]; then
         envs+=("DYLD_INSERT_LIBRARIES=$LIB" "DROVER_PROXY=$proxy" "DROVER_PACKET=$SUPPORT/drover-packet.bin")
-        [ "$(ini_get log)" = 1 ] && envs+=("DROVER_LOG=$SUPPORT/drover.log")
+        case "$(ini_get log)" in
+            1) envs+=("DROVER_LOG=$SUPPORT/drover.log") ;;
+            2) envs+=("DROVER_LOG=$SUPPORT/drover.log" "DROVER_VERBOSE=1") ;;
+        esac
     fi
 
     cd / || return 1

@@ -51,7 +51,7 @@ fix and no proxy password support (the proxy must not need a password).
 
 `~/Library/Application Support/Drover/`:
 
-- `drover.ini`: settings. `proxy = ...`, and `log = 1` to write `drover.log` for troubleshooting.
+- `drover.ini`: settings. `proxy = ...`, and `log = 1` (or `2` for more detail) to write `drover.log` for troubleshooting. `Drover Diagnostics.command` collects a report on the Desktop.
 - `drover-packet.bin`: optional. Its bytes are sent before the voice fix on each new voice connection. It is
   re-read every time, so you can swap it without restarting Discord.
 - `libdrover.dylib`, `drover-launch`: the library and the launcher.
