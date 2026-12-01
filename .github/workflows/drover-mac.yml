@@ -1,0 +1,40 @@
+name: Drover for macOS
+
+on:
+  push:
+    paths:
+      - "drover-mac/**"
+      - ".github/workflows/drover-mac.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the library logic (LD_PRELOAD build)
+        run: make -C drover-mac test
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal libdrover.dylib
+        run: |
+          make -C drover-mac
+          lipo -info drover-mac/build/libdrover.dylib
+          lipo -verify_arch arm64 x86_64 drover-mac/build/libdrover.dylib
+      - name: Test the library with DYLD_INSERT_LIBRARIES
+        run: make -C drover-mac test
+      - name: Test installer and launcher
+        run: bash drover-mac/tests/mac_install_test.sh
+      - name: Package
+        run: make -C drover-mac package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Drover-macOS
+          # The inner zip keeps the installer's executable bit.
+          path: drover-mac/build/Drover-macOS.zip

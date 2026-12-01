@@ -1,0 +1,234 @@
+#!/bin/bash
+# Drover for macOS: starts Discord with the proxy and the voice fix.
+#
+#   drover-launch /Applications/Discord.app            start Discord through Drover
+#   drover-launch --check /Applications/Discord.app    exit 0 if the voice fix can load
+#   drover-launch --prepare /Applications/Discord.app  re-sign Discord so it can load
+#
+# Settings live in ~/Library/Application Support/Drover/drover.ini:
+#   [drover]
+#   proxy = socks5://user:pass@127.0.0.1:1080   (http or socks5; empty = Direct mode)
+#   log = 0                                     (1 writes drover.log next to this file)
+# Put an optional drover-packet.bin in the same folder; it is re-read for every
+# new voice connection, like on Windows.
+
+set -u
+
+SUPPORT="$HOME/Library/Application Support/Drover"
+INI="$SUPPORT/drover.ini"
+LIB="$SUPPORT/libdrover.dylib"
+PLISTBUDDY=/usr/libexec/PlistBuddy
+
+if [ -t 0 ] || [ -n "${DROVER_NO_GUI:-}" ]; then GUI=0; else GUI=1; fi
+
+say() { # message
+    if [ "$GUI" = 1 ]; then
+        osascript - "$1" >/dev/null 2>&1 <<'EOF'
+on run argv
+    display dialog (item 1 of argv) with title "Drover" buttons {"OK"} default button "OK" with icon caution
+end run
+EOF
+    else
+        printf '%s\n' "$1" >&2
+    fi
+}
+
+ask() { # message, cancel-button, ok-button -> exit 0 if ok
+    if [ "$GUI" = 1 ]; then
+        local r
+        r=$(osascript - "$1" "$2" "$3" 2>/dev/null <<'EOF'
+on run argv
+    set d to display dialog (item 1 of argv) with title "Drover" buttons {item 2 of argv, item 3 of argv} default button (item 3 of argv)
+    return button returned of d
+end run
+EOF
+        )
+        [ "$r" = "$3" ]
+    else
+        local a
+        printf '%s\n[%s/%s] ' "$1" "$3" "$2" >&2
+        read -r a
+        case "$a" in [yY]*|"$3") return 0 ;; *) return 1 ;; esac
+    fi
+}
+
+plist() { # app, key
+    "$PLISTBUDDY" -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null
+}
+
+ini_get() { # key
+    [ -f "$INI" ] || return 0
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$INI" | tail -n 1 | sed 's/[[:space:]]*$//'
+}
+
+# All executables in the bundle that Discord runs: the app and its helpers.
+app_executables() { # app
+    local app="$1" h
+    printf '%s\n' "$app/Contents/MacOS/$(plist "$app" CFBundleExecutable)"
+    for h in "$app"/Contents/Frameworks/*.app; do
+        [ -d "$h" ] && printf '%s\n' "$h/Contents/MacOS/$(plist "$h" CFBundleExecutable)"
+    done
+}
+
+# Can DYLD_INSERT_LIBRARIES load our library into this executable?
+exe_allows_injection() { # executable
+    local info flags ents
+    info=$(codesign -dv "$1" 2>&1) || return 0 # unsigned: allowed
+    flags=$(printf '%s' "$info" | sed -n 's/.*flags=0x\([0-9a-fA-F]*\).*/\1/p' | head -n 1)
+    flags=$((16#${flags:-0}))
+    if (( flags & 0x800 )); then return 1; fi # restrict
+    ents=$(codesign -d --entitlements :- "$1" 2>/dev/null | tr -d ' \t\r\n')
+    has() { printf '%s' "$ents" | grep -q "<key>com.apple.security.cs.$1</key><true/>"; }
+    if (( flags & 0x10000 )); then # hardened runtime
+        has allow-dyld-environment-variables || return 1
+        has disable-library-validation || return 1
+    elif (( flags & 0x2000 )); then # library validation
+        has disable-library-validation || return 1
+    fi
+    return 0
+}
+
+check_app() { # app
+    local exe
+    while IFS= read -r exe; do
+        exe_allows_injection "$exe" || return 1
+    done < <(app_executables "$1")
+    return 0
+}
+
+prepare_app() { # app
+    local app="$1" cmd
+    # Re-sign without the hardened runtime so macOS honours DYLD_INSERT_LIBRARIES.
+    cmd="codesign --force --deep --sign - $(printf '%q' "$app") && xattr -dr com.apple.quarantine $(printf '%q' "$app") 2>/dev/null; true"
+    if [ -w "$app" ] && [ -w "$app/Contents" ]; then
+        bash -c "$cmd" || return 1
+    elif [ "$GUI" = 1 ]; then
+        osascript - "$cmd" >/dev/null <<'EOF' || return 1
+on run argv
+    do shell script (item 1 of argv) with administrator privileges
+end run
+EOF
+    else
+        sudo bash -c "$cmd" || return 1
+    fi
+    check_app "$app"
+}
+
+# Splits a proxy URL into P_KIND (http/socks5), P_AUTH (user:pass), P_HOST, P_PORT.
+parse_proxy() { # url
+    local re='^(([A-Za-z0-9]+)://)?((.*)@)?(\[[^]]*\]|[^:/@]+):([0-9]+)/*$' scheme
+    P_KIND="" P_AUTH="" P_HOST="" P_PORT=""
+    [ -z "$1" ] && return 0
+    [[ $1 =~ $re ]] || return 1
+    scheme=$(printf '%s' "${BASH_REMATCH[2]:-http}" | tr '[:upper:]' '[:lower:]')
+    P_AUTH="${BASH_REMATCH[4]}" P_HOST="${BASH_REMATCH[5]}" P_PORT="${BASH_REMATCH[6]}"
+    case "$scheme" in
+        http|https) P_KIND=http ;;
+        socks5|socks5h|socks) P_KIND=socks5 ;;
+        *) return 1 ;;
+    esac
+    [ "$P_PORT" -ge 1 ] && [ "$P_PORT" -le 65535 ]
+}
+
+main_pid() { # executable name
+    pgrep -x "$1" 2>/dev/null | head -n 1
+}
+
+quit_app() { # bundle id, executable name
+    local i
+    osascript -e "tell application id \"$1\" to quit" >/dev/null 2>&1
+    for i in $(seq 1 30); do
+        [ -z "$(main_pid "$2")" ] && return 0
+        sleep 0.5
+    done
+    pkill -x "$2"
+    sleep 1
+    [ -z "$(main_pid "$2")" ]
+}
+
+launch() { # app
+    local app="${1%/}" exe bid bin pidfile pid proxy inject=1 auth_prefix=""
+    exe=$(plist "$app" CFBundleExecutable)
+    bid=$(plist "$app" CFBundleIdentifier)
+    bin="$app/Contents/MacOS/$exe"
+    if [ -z "$exe" ] || [ ! -x "$bin" ]; then
+        say "Discord was not found at $app. Run the Drover installer again."
+        return 1
+    fi
+
+    proxy=$(ini_get proxy)
+    if ! parse_proxy "$proxy"; then
+        say "The proxy in drover.ini is not valid: $proxy
+Use http://host:port or socks5://user:password@host:port."
+        return 1
+    fi
+
+    mkdir -p "$SUPPORT/run"
+    pidfile="$SUPPORT/run/$bid.pid"
+    pid=$(main_pid "$exe")
+    if [ -n "$pid" ]; then
+        if [ -f "$pidfile" ] && [ "$(cat "$pidfile")" = "$pid" ]; then
+            open -a "$app" # already running through Drover: bring it forward
+            return 0
+        fi
+        ask "$exe is already running without Drover. Quit it and start it again through Drover?" "Cancel" "Restart" || return 0
+        if ! quit_app "$bid" "$exe"; then
+            say "Could not quit $exe. Quit it yourself, then try again."
+            return 1
+        fi
+    fi
+
+    if [ ! -f "$LIB" ]; then
+        inject=0
+    elif ! check_app "$app"; then
+        # Happens on first use, and again after Discord updates itself.
+        if ask "Discord needs to be re-signed on this Mac before Drover can load into it (the voice fix$( [ -n "$P_AUTH" ] && printf ' and proxy login')).
+
+This removes Discord's own signature: macOS will ask for microphone and camera access again, and Discord may ask for your keychain once. Discord's own app updates can fail afterwards; then download Discord again and start it through Drover." "Proxy only" "Re-sign"; then
+            if ! prepare_app "$app"; then
+                say "Re-signing Discord failed. If macOS asked about \"App Management\", allow Terminal (or Drover) in System Settings > Privacy & Security > App Management and try again."
+                inject=0
+            fi
+        else
+            inject=0
+        fi
+    fi
+    if [ "$inject" = 0 ] && [ -z "$P_KIND" ]; then
+        say "Direct mode only does the voice fix, which needs the re-signed Discord. Starting Discord normally."
+        open -a "$app"
+        return 0
+    fi
+
+    local args=() envs=(NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1)
+    if [ -n "$P_KIND" ]; then
+        args+=("--proxy-server=$P_KIND://$P_HOST:$P_PORT")
+        [ -n "$P_AUTH" ] && auth_prefix="$P_AUTH@"
+        if [ "$inject" = 1 ] || [ "$P_KIND" = http ]; then
+            # Like Drover on Windows. With the library loaded, CONNECTs sent to
+            # a SOCKS5 proxy are converted to SOCKS5.
+            envs+=("http_proxy=http://$auth_prefix$P_HOST:$P_PORT" "https_proxy=http://$auth_prefix$P_HOST:$P_PORT"
+                   "HTTP_PROXY=http://$auth_prefix$P_HOST:$P_PORT" "HTTPS_PROXY=http://$auth_prefix$P_HOST:$P_PORT")
+        else
+            envs+=("ALL_PROXY=socks5h://$auth_prefix$P_HOST:$P_PORT" "all_proxy=socks5h://$auth_prefix$P_HOST:$P_PORT")
+        fi
+    fi
+    if [ "$inject" = 1 ]; then
+        envs+=("DYLD_INSERT_LIBRARIES=$LIB" "DROVER_PROXY=$proxy" "DROVER_PACKET=$SUPPORT/drover-packet.bin")
+        [ "$(ini_get log)" = 1 ] && envs+=("DROVER_LOG=$SUPPORT/drover.log")
+    fi
+
+    cd / || return 1
+    nohup env "${envs[@]}" "$bin" ${args[@]+"${args[@]}"} >/dev/null 2>&1 &
+    pid=$!
+    disown "$pid" 2>/dev/null
+    printf '%s\n' "$pid" >"$pidfile"
+    return 0
+}
+
+case "${1:-}" in
+    --check) check_app "${2%/}" ;;
+    --prepare) prepare_app "${2%/}" ;;
+    --parse) parse_proxy "${2:-}" && printf '%s|%s|%s|%s\n' "$P_KIND" "$P_AUTH" "$P_HOST" "$P_PORT" ;;
+    ""|-h|--help) sed -n '2,15p' "$0" ;;
+    *) launch "$1" ;;
+esac
