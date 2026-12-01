@@ -27,6 +27,8 @@ jobs:
           make -C drover-mac
           lipo -info drover-mac/build/libdrover.dylib
           lipo drover-mac/build/libdrover.dylib -verify_arch arm64 x86_64
+      - name: Load check (diagnostics)
+        run: bash drover-mac/tests/mac_load_check.sh
       - name: Test the library with DYLD_INSERT_LIBRARIES
         run: make -C drover-mac test
       - name: Test installer and launcher

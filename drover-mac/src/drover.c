@@ -100,8 +100,10 @@ struct msghdr_x {
     int msg_flags;
     size_t msg_datalen;
 };
+#if !defined(DROVER_NO_PRIVATE_HOOKS)
 extern ssize_t sendmsg_x(int s, const struct msghdr_x *msgp, unsigned int cnt, int flags);
 extern int close_nocancel_sym(int fd) __asm("_close$NOCANCEL");
+#endif
 
 #define DYLD_INTERPOSE(_replacement, _replacee)                                  \
     __attribute__((used)) static struct {                                        \
@@ -161,7 +163,6 @@ static struct {
 
 static int log_fd = -1;
 static int verbose;
-static __thread int in_hook;
 
 static void dlog(const char *fmt, ...)
 {
@@ -176,9 +177,7 @@ static void dlog(const char *fmt, ...)
     if (n > (int)sizeof(buf) - 2)
         n = (int)sizeof(buf) - 2;
     buf[n++] = '\n';
-    in_hook++;
     (void)!real_write(log_fd, buf, (size_t)n);
-    in_hook--;
 }
 
 static int hexval(char c)
@@ -861,7 +860,7 @@ static int my_socket(int domain, int type, int protocol)
 {
     ENTER();
     int fd = real_socket(domain, type, protocol);
-    if (fd < 0 || fd >= MAX_TRACKED_FD || !cfg.enabled || in_hook)
+    if (fd < 0 || fd >= MAX_TRACKED_FD || !cfg.enabled)
         return fd;
     int base = type;
 #if defined(SOCK_NONBLOCK)
@@ -875,9 +874,7 @@ static int my_socket(int domain, int type, int protocol)
             st = ST_UDP | ST_FRESH;
     }
     int saved = errno;
-    in_hook++;
     forget_fd(fd);
-    in_hook--;
     errno = saved;
     if (st)
         atomic_store(&fd_state[fd], st);
@@ -887,10 +884,8 @@ static int my_socket(int domain, int type, int protocol)
 static int my_close(int fd)
 {
     ENTER();
-    if (fdst(fd) && !in_hook) {
-        in_hook++;
+    if (fdst(fd)) {
         forget_fd(fd);
-        in_hook--;
     }
     return real_close(fd);
 }
@@ -899,17 +894,15 @@ static ssize_t my_write(int fd, const void *buf, size_t len)
 {
     ENTER();
     uint8_t st = fdst(fd);
-    if (in_hook || !(st & ST_FRESH))
+    if (!(st & ST_FRESH))
         return real_write(fd, buf, len);
     ssize_t r;
-    in_hook++;
     if (st & ST_UDP) {
         udp_first_send(fd, NULL, 0, len);
         r = real_write(fd, buf, len);
     } else if (!tcp_first_send(fd, buf, len, 0, &r)) {
         r = real_write(fd, buf, len);
     }
-    in_hook--;
     return r;
 }
 
@@ -917,17 +910,15 @@ static ssize_t my_send(int fd, const void *buf, size_t len, int flags)
 {
     ENTER();
     uint8_t st = fdst(fd);
-    if (in_hook || !(st & ST_FRESH))
+    if (!(st & ST_FRESH))
         return real_send(fd, buf, len, flags);
     ssize_t r;
-    in_hook++;
     if (st & ST_UDP) {
         udp_first_send(fd, NULL, 0, len);
         r = real_send(fd, buf, len, flags);
     } else if (!tcp_first_send(fd, buf, len, flags, &r)) {
         r = real_send(fd, buf, len, flags);
     }
-    in_hook--;
     return r;
 }
 
@@ -935,17 +926,15 @@ static ssize_t my_sendto(int fd, const void *buf, size_t len, int flags, const s
 {
     ENTER();
     uint8_t st = fdst(fd);
-    if (in_hook || !(st & ST_FRESH))
+    if (!(st & ST_FRESH))
         return real_sendto(fd, buf, len, flags, to, tolen);
     ssize_t r;
-    in_hook++;
     if (st & ST_UDP) {
         udp_first_send(fd, to, tolen, len);
         r = real_sendto(fd, buf, len, flags, to, tolen);
     } else if (to || !tcp_first_send(fd, buf, len, flags, &r)) {
         r = real_sendto(fd, buf, len, flags, to, tolen);
     }
-    in_hook--;
     return r;
 }
 
@@ -953,15 +942,13 @@ static ssize_t my_sendmsg(int fd, const struct msghdr *msg, int flags)
 {
     ENTER();
     uint8_t st = fdst(fd);
-    if (in_hook || !(st & ST_FRESH) || !msg)
+    if (!(st & ST_FRESH) || !msg)
         return real_sendmsg(fd, msg, flags);
-    in_hook++;
     if (st & ST_UDP)
         udp_first_send(fd, msg->msg_name, msg->msg_namelen, iov_total(msg->msg_iov, (int)msg->msg_iovlen));
     else
         take_fresh(fd, ST_TCP);
     ssize_t r = real_sendmsg(fd, msg, flags);
-    in_hook--;
     return r;
 }
 
@@ -969,10 +956,8 @@ static ssize_t my_read(int fd, void *buf, size_t len)
 {
     ENTER();
     ssize_t r;
-    if (!in_hook && (fdst(fd) & ST_PENDING)) {
-        in_hook++;
+    if ((fdst(fd) & ST_PENDING)) {
         int handled = pending_read(fd, buf, len, 0, &r);
-        in_hook--;
         if (handled)
             return r;
     }
@@ -983,10 +968,8 @@ static ssize_t my_recv(int fd, void *buf, size_t len, int flags)
 {
     ENTER();
     ssize_t r;
-    if (!in_hook && (fdst(fd) & ST_PENDING)) {
-        in_hook++;
+    if ((fdst(fd) & ST_PENDING)) {
         int handled = pending_read(fd, buf, len, flags, &r);
-        in_hook--;
         if (handled)
             return r;
     }
@@ -997,10 +980,8 @@ static ssize_t my_recvfrom(int fd, void *buf, size_t len, int flags, struct sock
 {
     ENTER();
     ssize_t r;
-    if (!in_hook && (fdst(fd) & ST_PENDING)) {
-        in_hook++;
+    if ((fdst(fd) & ST_PENDING)) {
         int handled = pending_read(fd, buf, len, flags, &r);
-        in_hook--;
         if (handled)
             return r;
     }
@@ -1009,12 +990,11 @@ static ssize_t my_recvfrom(int fd, void *buf, size_t len, int flags, struct sock
 
 #if defined(__APPLE__)
 
+#if !defined(DROVER_NO_PRIVATE_HOOKS)
 static int my_close_nocancel(int fd)
 {
-    if (fdst(fd) && !in_hook) {
-        in_hook++;
+    if (fdst(fd)) {
         forget_fd(fd);
-        in_hook--;
     }
     return close_nocancel_sym(fd);
 }
@@ -1022,26 +1002,26 @@ static int my_close_nocancel(int fd)
 static ssize_t my_sendmsg_x(int fd, const struct msghdr_x *msgp, unsigned int cnt, int flags)
 {
     uint8_t st = fdst(fd);
-    if (in_hook || !(st & ST_FRESH) || !msgp || !cnt)
+    if (!(st & ST_FRESH) || !msgp || !cnt)
         return sendmsg_x(fd, msgp, cnt, flags);
-    in_hook++;
     if (st & ST_UDP)
         udp_first_send(fd, msgp[0].msg_name, msgp[0].msg_namelen, iov_total(msgp[0].msg_iov, msgp[0].msg_iovlen));
     else
         take_fresh(fd, ST_TCP);
     ssize_t r = sendmsg_x(fd, msgp, cnt, flags);
-    in_hook--;
     return r;
 }
 
+DYLD_INTERPOSE(my_close_nocancel, close_nocancel_sym)
+DYLD_INTERPOSE(my_sendmsg_x, sendmsg_x)
+#endif
+
 DYLD_INTERPOSE(my_socket, socket)
 DYLD_INTERPOSE(my_close, close)
-DYLD_INTERPOSE(my_close_nocancel, close_nocancel_sym)
 DYLD_INTERPOSE(my_write, write)
 DYLD_INTERPOSE(my_send, send)
 DYLD_INTERPOSE(my_sendto, sendto)
 DYLD_INTERPOSE(my_sendmsg, sendmsg)
-DYLD_INTERPOSE(my_sendmsg_x, sendmsg_x)
 DYLD_INTERPOSE(my_read, read)
 DYLD_INTERPOSE(my_recv, recv)
 DYLD_INTERPOSE(my_recvfrom, recvfrom)
