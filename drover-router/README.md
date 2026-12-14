@@ -16,6 +16,8 @@ everything except the start of Discord voice connections alone.
   <https://openwrt.org/toh/d-link/start>.
 - Your devices must connect to *this* router (its Wi-Fi or its LAN ports). It
   can sit behind your internet provider's box; that's fine.
+- Router still on its maker's software? See
+  [A firmware image with Drover already in it](#a-firmware-image-with-drover-already-in-it).
 - SSH to the router. On a Mac, open Terminal and type `ssh root@192.168.1.1`
   (OpenWrt's usual address).
 
@@ -90,6 +92,33 @@ Copy `install.sh` and the `bin` folder to the router (for example
 `scp -O -r install.sh bin root@192.168.1.1:/tmp/`), then on the router:
 `cd /tmp && sh install.sh`.
 
+## A firmware image with Drover already in it
+
+For a router that still runs its maker's software, `image/build-image.sh` makes
+an OpenWrt image with Drover inside, using OpenWrt's official ImageBuilder (the
+same packages as OpenWrt's own image for that router). It can also preset the
+router's first-start settings: its address, Wi-Fi names and password, Wi-Fi
+country and router password. Flash it once and the router comes back with
+working Wi-Fi and Drover running, with nothing to set up over SSH. For example,
+a D-Link DIR-853 A3 behind an internet provider's box, keeping D-Link's address
+and the Wi-Fi from its sticker:
+
+```sh
+OPENWRT=25.12.6 TARGET=ramips/mt7621 PROFILE=dlink_dir-853-a3 CPU=mipsel \
+LAN_IP=192.168.0.1 COUNTRY=AE \
+WIFI_2G='dlink-XXXX' WIFI_5G='dlink-XXXX-5GHz' WIFI_KEY='password from the sticker' \
+ROOT_PASSWORD='a router password' \
+sh image/build-image.sh ~/drover-image
+```
+
+Needs Linux with `curl`, `make`, GNU `awk`, `zstd` and `openssl`. The settings
+go in as OpenWrt board defaults (`/etc/board.d/99-drover-settings`), so they
+also come back after a reset to defaults. The image holds the passwords you
+give it: keep it private. On D-Link models that take OpenWrt from their own
+firmware page, the `factory.bin` image is the one to upload there; the script
+checks its D-Link signature, which OpenWrt's `dlink-sge-image` tool sometimes
+gets wrong, and signs it again if needed.
+
 ## How it works
 
 Providers that block Discord voice recognise a voice connection by its first
@@ -121,12 +150,15 @@ make                      # build/drover-router for this machine
 sudo make test            # simulated home network: phone -> router -> voice server
 make cross ZIG="python3 -m ziglang"   # bin/ (pip install ziglang==0.17.1)
 sudo python3 tests/openwrt_test.py openwrt-25.12.6-x86-64-rootfs.tar.gz
+sudo python3 tests/openwrt_test.py --image openwrt-25.12.6-x86-64-rootfs.tar.gz
 ```
 
 `tests/openwrt_test.py` boots a real OpenWrt root filesystem (procd, netifd,
 fw4, logd) as the router, installs with `install.sh` the way a user would, and
 checks voice from a simulated phone, firewall restarts, settings changes, crash
-recovery, updating, a damaged download and uninstalling. The binaries in `bin/`
+recovery, updating, a damaged download and uninstalling. With `--image` it
+starts OpenWrt the way an image from `build-image.sh` does and checks that the
+first start applies the settings and runs Drover by itself. The binaries in `bin/`
 are static (musl) builds for MIPS (big- and little-endian), ARMv6+, ARM64 and
 x86-64; the CI workflow rebuilds them, checks they match, and runs the network
 test on the MIPS builds under qemu.

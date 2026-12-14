@@ -13,6 +13,9 @@
 #
 # Without internet on the router: copy this script and bin/drover-router-<cpu>
 # (and bin/SHA256SUMS) to the router's /tmp, then run: sh /tmp/install.sh
+#
+# To put Drover into a firmware image instead (see image/build-image.sh):
+#   sh install.sh stage <image files folder> <cpu> [lan device]
 
 DROVER_BASE="${DROVER_BASE:-https://raw.githubusercontent.com/hihowawya/clanker-raider-releases/refs/heads/claude/discord-drover-mac-kaqkp2/drover-router}"
 BIN=/usr/sbin/drover-router
@@ -59,6 +62,33 @@ fetch() { # url file
 	else
 		curl -fsSL -o "$2" "$1" </dev/null
 	fi
+}
+
+# Puts bin/drover-router-<cpu> from next to this script (or downloaded) into
+# $2, checked against SHA256SUMS.
+get_binary() {
+	local cpu="$1" out="$2" here f want got
+	rm -f "$out" "$out.sums"
+	here="$(dirname "$0" 2>/dev/null)"
+	for f in "./drover-router-$cpu" "$here/drover-router-$cpu" "$here/bin/drover-router-$cpu"; do
+		[ -f "$f" ] || continue
+		cp "$f" "$out" || die "cannot copy $f."
+		say "Drover: using the copy in $(dirname "$f")."
+		[ -f "$(dirname "$f")/SHA256SUMS" ] && cp "$(dirname "$f")/SHA256SUMS" "$out.sums"
+		break
+	done
+	if [ ! -f "$out" ]; then
+		say "Drover: downloading..."
+		fetch "$DROVER_BASE/bin/drover-router-$cpu" "$out" || die "download failed. Is the router online? Try: wget -O /dev/null https://raw.githubusercontent.com"
+		fetch "$DROVER_BASE/bin/SHA256SUMS" "$out.sums" || die "download of SHA256SUMS failed."
+	fi
+	if [ -f "$out.sums" ]; then
+		want="$(sed -n "s/^\([0-9a-f]\{64\}\)  drover-router-$cpu\$/\1/p" "$out.sums")"
+		got="$(sha256sum "$out" | cut -d' ' -f1)"
+		rm -f "$out.sums"
+		[ -n "$want" ] && [ "$want" = "$got" ] || { rm -f "$out"; die "the downloaded program is damaged (checksum mismatch). Try again."; }
+	fi
+	chmod 755 "$out"
 }
 
 install_pkg() {
@@ -160,10 +190,33 @@ keep_on_upgrade() {
 	done
 }
 
+# The files Drover needs, written into a firmware image's files folder (the
+# ImageBuilder's FILES=). The image then starts Drover from its first boot.
+stage() {
+	local root="$1" cpu="$2" lan="${3:-br-lan}"
+	[ -n "$root" ] && [ -d "$root" ] && [ -n "$cpu" ] || die "usage: sh install.sh stage <image files folder> <cpu> [lan device]"
+	case "$cpu" in mipsel | mips | aarch64 | arm | x86_64) ;; *) die "unknown cpu '$cpu' (mipsel, mips, aarch64, arm or x86_64)." ;; esac
+	BIN="$root/usr/sbin/drover-router"
+	INIT="$root/etc/init.d/drover"
+	CONF="$root/etc/config/drover"
+	DATA="$root/etc/drover"
+	mkdir -p "$root/usr/sbin" "$root/etc/init.d" "$root/etc/config" "$root/etc/rc.d" "$DATA" "$root/lib/upgrade/keep.d"
+	get_binary "$cpu" "$BIN"
+	write_init
+	rm -f "$CONF"
+	write_config "$lan"
+	ln -sf ../init.d/drover "$root/etc/rc.d/S95drover"
+	ln -sf ../init.d/drover "$root/etc/rc.d/K10drover"
+	# Kept when the router is later upgraded with "keep settings".
+	printf '%s\n' /usr/sbin/drover-router /etc/init.d/drover /etc/drover/ /etc/rc.d/S95drover /etc/rc.d/K10drover \
+		>"$root/lib/upgrade/keep.d/drover"
+	say "Drover: added to $root ($cpu, for devices on $lan)."
+}
+
 uninstall() {
 	[ -x "$INIT" ] && { "$INIT" stop; "$INIT" disable; } </dev/null 2>/dev/null
 	nft delete table ip drover 2>/dev/null
-	rm -f "$BIN" "$INIT" "$CONF"
+	rm -f "$BIN" "$INIT" "$CONF" /lib/upgrade/keep.d/drover
 	rm -rf "$DATA"
 	if [ -f /etc/sysupgrade.conf ]; then
 		grep -vxF -e "$BIN" -e "$INIT" -e "$DATA/" -e /etc/rc.d/S95drover -e /etc/rc.d/K10drover \
@@ -175,6 +228,9 @@ uninstall() {
 }
 
 main() {
+	case "$1" in
+		stage) shift; stage "$@"; return ;;
+	esac
 	[ "$(id -u)" = 0 ] || die "run this as root on the router."
 	[ -f /etc/openwrt_release ] || die "this is for routers running OpenWrt."
 	case "$1" in
@@ -184,31 +240,13 @@ main() {
 	esac
 	command -v nft >/dev/null 2>&1 || die "this router has no nftables: it needs OpenWrt 22.03 or newer. Update OpenWrt first."
 
-	local cpu lan tmp here sums want got
+	local cpu lan tmp
 	cpu="$(cpu_name)"
 	[ -n "$cpu" ] || die "this router's CPU ($(uname -m)) is not supported yet."
 	say "Drover: router CPU family is $cpu."
 
 	tmp="/tmp/drover-router.new"
-	rm -f "$tmp" /tmp/drover-SHA256SUMS
-	here="$(dirname "$0" 2>/dev/null)"
-	if [ -f "./drover-router-$cpu" ] || [ -f "$here/drover-router-$cpu" ] || [ -f "$here/bin/drover-router-$cpu" ]; then
-		for f in "./drover-router-$cpu" "$here/drover-router-$cpu" "$here/bin/drover-router-$cpu"; do
-			[ -f "$f" ] && { cp "$f" "$tmp"; sums="$(dirname "$f")/SHA256SUMS"; break; }
-		done
-		say "Drover: using the copy in $(dirname "$f")."
-		[ -f "$sums" ] && cp "$sums" /tmp/drover-SHA256SUMS
-	else
-		say "Drover: downloading..."
-		fetch "$DROVER_BASE/bin/drover-router-$cpu" "$tmp" || die "download failed. Is the router online? Try: wget -O /dev/null https://raw.githubusercontent.com"
-		fetch "$DROVER_BASE/bin/SHA256SUMS" /tmp/drover-SHA256SUMS || die "download of SHA256SUMS failed."
-	fi
-	if [ -f /tmp/drover-SHA256SUMS ]; then
-		want="$(sed -n "s/^\([0-9a-f]\{64\}\)  drover-router-$cpu\$/\1/p" /tmp/drover-SHA256SUMS)"
-		got="$(sha256sum "$tmp" | cut -d' ' -f1)"
-		[ -n "$want" ] && [ "$want" = "$got" ] || die "the downloaded program is damaged (checksum mismatch). Try again."
-	fi
-	chmod 755 "$tmp"
+	get_binary "$cpu" "$tmp"
 	"$tmp" --version >/dev/null 2>&1 </dev/null || die "the program does not run on this router (CPU $cpu, $(uname -m))."
 
 	[ -x "$INIT" ] && "$INIT" stop </dev/null >/dev/null 2>&1

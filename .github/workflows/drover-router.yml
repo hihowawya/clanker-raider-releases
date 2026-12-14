@@ -68,7 +68,23 @@ jobs:
             curl -fsSL "$base/sha256sums" | grep " \*openwrt-$v-x86-64-rootfs.tar.gz\$" \
               | awk -v f="$f" '{print $1"  "f}' | sha256sum -c -
             sudo python3 tests/openwrt_test.py "$f"
+            sudo python3 tests/openwrt_test.py --image "$f"
           done
+
+      - name: Firmware image with Drover (D-Link DIR-853 A3, OpenWrt ImageBuilder)
+        run: |
+          sudo apt-get install -y -q gawk zstd
+          OPENWRT=25.12.6 TARGET=ramips/mt7621 PROFILE=dlink_dir-853-a3 CPU=mipsel \
+            WORK=/tmp/img-work sh image/build-image.sh /tmp/img
+          ib=/tmp/img-work/openwrt-imagebuilder-25.12.6-ramips-mt7621.Linux-x86_64
+          cd /tmp/img
+          sha256sum -c SHA256SUMS
+          tar -xOf *-squashfs-sysupgrade.bin --wildcards '*/root' >root.sqfs
+          "$ib/staging_dir/host/bin/unsquashfs4" -l root.sqfs >files.txt
+          for f in usr/sbin/drover-router etc/init.d/drover etc/config/drover etc/rc.d/S95drover lib/upgrade/keep.d/drover; do
+            grep -q "squashfs-root/$f\$" files.txt || { echo "missing in the image: $f"; exit 1; }
+          done
+          ! grep -q "etc/board.d/99-drover-settings" files.txt
 
       - uses: actions/upload-artifact@v4
         if: always()

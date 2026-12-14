@@ -10,7 +10,11 @@ crash recovery and uninstalling.
 
     sudo python3 tests/openwrt_test.py openwrt-25.12.6-x86-64-rootfs.tar.gz
 
-Needs root, iproute2, nft, unshare and nsenter. Uses bin/drover-router-x86_64.
+With --image it instead boots OpenWrt the way a firmware image made by
+image/build-image.sh does: Drover's files and first-start settings are in the
+root file system before the first boot, and nothing is installed by hand.
+
+Needs root, iproute2, nft, unshare, nsenter and openssl. Uses bin/drover-router-x86_64.
 """
 
 import json
@@ -76,9 +80,15 @@ config device
 	list ports 'eth0'
 """
 
+# First-start settings of the --image test (what build-image.sh puts in an image).
+IMAGE_SETTINGS = {"LAN_IP": "192.168.50.1", "COUNTRY": "AE", "WIFI_SSID": "Drover test",
+                  "WIFI_KEY": "drover-test-key", "ROOT_PASSWORD": "drover-test-pw"}
+
 
 class OpenWrt:
-    def __init__(self, rootfs_tar):
+    def __init__(self, rootfs_tar, image=False):
+        self.image = image
+        self.first_boot = {}
         self.tar = os.path.abspath(rootfs_tar)
         self.tmp = tempfile.mkdtemp(prefix="drover-openwrt-")
         self.root = os.path.join(self.tmp, "rootfs")
@@ -118,14 +128,23 @@ class OpenWrt:
         sh("ip", "link", "set", "eth0", "up", ns=NS_SERVER)
         sh("ip", "route", "add", "default", "via", "203.0.113.1", ns=NS_SERVER)
 
-        with open(os.path.join(self.root, "etc/config/network"), "w") as f:
-            f.write(NETWORK % {"bridge": BRIDGE if self.lan == "br-lan" else "", "lan": self.lan})
-        # Drover's files, where a user would copy them.
-        d = os.path.join(self.root, "root/drover")
-        os.makedirs(os.path.join(d, "bin"))
-        shutil.copy(os.path.join(ROUTER_DIR, "install.sh"), d)
-        for name in ("drover-router-x86_64", "SHA256SUMS"):
-            shutil.copy(os.path.join(ROUTER_DIR, "bin", name), os.path.join(d, "bin"))
+        network = NETWORK % {"bridge": BRIDGE if self.lan == "br-lan" else "", "lan": self.lan}
+        if self.image:
+            # What build-image.sh puts into the image's root file system.
+            sh("sh", os.path.join(ROUTER_DIR, "install.sh"), "stage", self.root, "x86_64", self.lan)
+            os.makedirs(os.path.join(self.root, "etc/board.d"), exist_ok=True)
+            subprocess.run(["sh", os.path.join(ROUTER_DIR, "image", "build-image.sh"), "--write-defaults",
+                            os.path.join(self.root, "etc/board.d/99-drover-settings")],
+                           env=dict(os.environ, **IMAGE_SETTINGS), check=True)
+        else:
+            with open(os.path.join(self.root, "etc/config/network"), "w") as f:
+                f.write(network)
+            # Drover's files, where a user would copy them.
+            d = os.path.join(self.root, "root/drover")
+            os.makedirs(os.path.join(d, "bin"))
+            shutil.copy(os.path.join(ROUTER_DIR, "install.sh"), d)
+            for name in ("drover-router-x86_64", "SHA256SUMS"):
+                shutil.copy(os.path.join(ROUTER_DIR, "bin", name), os.path.join(d, "bin"))
 
         self.unshare = subprocess.Popen(
             ["ip", "netns", "exec", NS_ROUTER, "unshare", "--pid", "--fork", "--mount", "--uts", "--propagation",
@@ -141,6 +160,26 @@ class OpenWrt:
                 break
             time.sleep(0.1)
         expect(self.init_pid, "OpenWrt's init did not start")
+        if self.image:
+            # The first start: OpenWrt writes its settings and starts what the image enabled.
+            for _ in range(90):
+                if self.run("pidof drover-router").stdout.strip() and \
+                        self.run("ls /etc/uci-defaults/50-root-passwd 2>/dev/null").stdout.strip() == "":
+                    break
+                time.sleep(1)
+            self.first_boot = {
+                "drover_pid": self.run("pidof drover-router").stdout.strip(),
+                "drover_table": self.nft_table(),
+                "lan_ip": self.run("uci -q get network.lan.ipaddr").stdout.strip(),
+                "shadow_root": self.run("grep '^root:' /etc/shadow").stdout.strip(),
+                "board": self.run("cat /etc/board.json").stdout,
+                "keep": self.run("sysupgrade -l").stdout,
+            }
+            # The test network's addresses on the WAN side (a home router gets these from the
+            # provider's box), and the LAN without a bridge where this kernel can't make one.
+            self.run("cat > /etc/config/network <<'EOF'\n%sEOF\n"
+                     "uci set drover.main.lan='%s' && uci commit drover && "
+                     "/etc/init.d/network restart && /etc/init.d/drover restart" % (network, self.lan), check=True)
         for _ in range(90):
             r = self.run("ubus call network.interface.lan status | jsonfilter -e '@.up';"
                          "ubus call network.interface.wan status | jsonfilter -e '@.up';"
@@ -200,8 +239,184 @@ class OpenWrt:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-def run(rootfs_tar):
-    net = OpenWrt(rootfs_tar)
+def installer_tests(net, test):
+    """Installing with install.sh on a running OpenWrt, the way a user does it."""
+    out = {}
+
+    def install():
+        r = net.run("cd /root/drover && sh ./install.sh")
+        out["install"] = r.stdout + r.stderr
+        expect(r.returncode == 0 and "Drover is running" in r.stdout, "install.sh failed:\n" + out["install"])
+    test("install.sh installs and starts it", install)
+    test("installer found the LAN device (%s)" % net.lan,
+         lambda: expect("devices on %s" % net.lan in out.get("install", ""), out.get("install")))
+    test("service is enabled at boot", lambda: expect("S95drover" in net.run("ls /etc/rc.d").stdout, "no S95drover"))
+    test("kept across firmware upgrades",
+         lambda: expect("/usr/sbin/drover-router" in net.run("cat /etc/sysupgrade.conf").stdout, "not in sysupgrade.conf"))
+    test("rules only take the LAN's traffic",
+         lambda: expect('iifname != "%s"' % net.lan in (net.nft_table() or ""), net.nft_table()))
+    test("voice from the phone gets the prelude", lambda: rt.check_prelude(net, 50001, 9001))
+    test("other UDP is left alone", lambda: rt.check_untouched(
+        net, [{"sock": "v", "op": "send", "host": rt.SERVER, "port": 50002, "data": (b"z" * 100).hex()},
+              {"sock": "v", "op": "recv"}], 50002, label="100-byte first packet"))
+
+    def log_levels():
+        log = net.run("logread -e drover").stdout
+        line = [l for l in log.splitlines() if "running:" in l]
+        expect(line and "daemon.info" in line[-1], "start message not logged as info:\n" + log)
+        expect("daemon.err" not in log, "errors in the log:\n" + log)
+    test("log lines are info, not errors", log_levels)
+
+    def report():
+        r = net.run("/etc/init.d/drover report")
+        expect("Drover is running." in r.stdout, r.stdout + r.stderr)
+        expect("fixed since it started: 1" in r.stdout, "counter not shown:\n" + r.stdout)
+        expect("sent the Drover prelude" in r.stdout, "no recent activity:\n" + r.stdout)
+    test("/etc/init.d/drover report", report)
+
+    def firewall_restart():
+        net.run("/etc/init.d/firewall restart", check=True)
+        expect(net.nft_table() is not None, "drover table gone after firewall restart")
+        rt.check_prelude(net, 50003, 9003)
+    test("firewall restart keeps it working", firewall_restart)
+
+    def service_restart():
+        pid = net.relay_pid()
+        net.run("/etc/init.d/drover restart", check=True)
+        net.wait_table(pid_not=pid)
+        rt.check_prelude(net, 50004, 9004)
+    test("service restart", service_restart)
+
+    def wait_mode(want_length, old_pid):
+        for _ in range(60):
+            t = net.nft_table()
+            if t and (("udp length 82" in t) == want_length) and net.relay_pid() not in ("", old_pid):
+                return
+            time.sleep(0.25)
+        raise rt.Failure("mode change not applied:\n%s" % net.nft_table())
+
+    def uci_change():
+        # The way a user does it by hand...
+        pid = net.relay_pid()
+        net.run("uci set drover.main.mode=all && uci commit drover && /etc/init.d/drover reload", check=True)
+        wait_mode(False, pid)
+        # ...and the way LuCI's Save & Apply does it (a config.change event to procd).
+        pid = net.relay_pid()
+        net.run("uci set drover.main.mode=discord && uci commit drover && "
+                "ubus call service event '{\"type\":\"config.change\",\"data\":{\"package\":\"drover\"}}'",
+                check=True)
+        wait_mode(True, pid)
+    test("settings changed with uci apply right away", uci_change)
+
+    def crash():
+        pid = net.relay_pid()
+        net.run("kill -9 %s" % pid, check=True)
+        net.wait_table(pid_not=pid, timeout=20)
+        rt.check_prelude(net, 50005, 9005)
+    test("procd restarts it if it crashes", crash)
+
+    def stop():
+        net.run("/etc/init.d/drover stop", check=True)
+        net.wait_table(present=False)
+        expect(net.relay_pid() == "", "still running")
+        rt.check_untouched(net, [{"sock": "v", "op": "send", "host": rt.SERVER, "port": 50006,
+                                  "data": rt.discovery(9006).hex()},
+                                 {"sock": "v", "op": "recv"}], 50006, label="stopped")
+        net.run("/etc/init.d/drover start", check=True)
+        net.wait_table()
+    test("stop removes the rules, start brings them back", stop)
+
+    def reinstall():
+        net.run("uci set drover.main.verbose=1 && uci commit drover", check=True)
+        r = net.run("cd /root/drover && sh ./install.sh")
+        expect(r.returncode == 0, r.stdout + r.stderr)
+        expect(net.run("uci get drover.main.verbose").stdout.strip() == "1", "settings were overwritten")
+        rt.check_prelude(net, 50007, 9007)
+    test("running install.sh again updates it and keeps settings", reinstall)
+
+    def damaged():
+        net.run("cd /root/drover/bin && cp SHA256SUMS /tmp/sums.bak && "
+                "h=$(sed -n 's/^\\([0-9a-f]*\\)  drover-router-x86_64$/\\1/p' SHA256SUMS) && "
+                "sed -i \"s/$h/$(echo $h | tr 0-9a-e 1-9a-f0)/\" SHA256SUMS && ! grep -q $h SHA256SUMS", check=True)
+        r = net.run("cd /root/drover && sh ./install.sh")
+        net.run("cp /tmp/sums.bak /root/drover/bin/SHA256SUMS", check=True)
+        expect(r.returncode != 0 and "damaged" in r.stderr, "checksum mismatch not caught:\n" + r.stdout + r.stderr)
+        expect(net.relay_pid() != "", "a failed update stopped the running one")
+    test("a damaged download is refused", damaged)
+
+    def uninstall():
+        r = net.run("cd /root/drover && sh ./install.sh uninstall")
+        expect(r.returncode == 0 and "removed" in r.stdout, r.stdout + r.stderr)
+        expect(net.nft_table() is None, "table still there")
+        left = net.run("ls /usr/sbin/drover-router /etc/init.d/drover /etc/config/drover /etc/drover /etc/rc.d/S95drover 2>/dev/null").stdout
+        expect(left.strip() == "", "files left: " + left)
+        expect("drover" not in net.run("cat /etc/sysupgrade.conf").stdout, "sysupgrade.conf not cleaned")
+        rt.check_untouched(net, [{"sock": "v", "op": "send", "host": rt.SERVER, "port": 50008,
+                                  "data": rt.discovery(9008).hex()},
+                                 {"sock": "v", "op": "recv"}], 50008, label="uninstalled")
+    test("uninstall removes everything", uninstall)
+
+    def online_install():
+        # The one-line install a user pastes, served from a web server on the "internet" side.
+        # (Not "python -m http.server": it looks up its own name in DNS first, and there is no DNS here.)
+        code = ("import functools, http.server, socketserver\n"
+                "socketserver.TCPServer.allow_reuse_address = True\n"
+                "h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=%r)\n"
+                "socketserver.TCPServer((%r, 8080), h).serve_forever()\n") % (ROUTER_DIR, rt.SERVER)
+        web = subprocess.Popen(["ip", "netns", "exec", NS_SERVER, sys.executable, "-I", "-c", code],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(1)
+            base = "http://%s:8080" % rt.SERVER
+            r = net.run("cd /tmp && wget -q -O- %s/install.sh | DROVER_BASE=%s sh" % (base, base))
+            expect(r.returncode == 0 and "downloading" in r.stdout and "Drover is running" in r.stdout,
+                   r.stdout + r.stderr)
+            rt.check_prelude(net, 50009, 9009)
+            r = net.run("cd /tmp && wget -q -O- %s/install.sh | sh -s -- uninstall" % base)
+            expect(r.returncode == 0 and "removed" in r.stdout, r.stdout + r.stderr)
+            expect(net.nft_table() is None, "table still there")
+        finally:
+            web.kill()
+            web.wait()
+    test("one-line install and uninstall, downloading", online_install)
+
+
+def image_tests(net, test):
+    """A router that started from an image made by image/build-image.sh."""
+    fb = net.first_boot
+    test("Drover started by itself on the first start",
+         lambda: expect(fb["drover_pid"] and fb["drover_table"], "not running after the first start:\n" + net.relay_output()))
+    test("first start used the image's LAN address",
+         lambda: expect(fb["lan_ip"].split("/")[0] == IMAGE_SETTINGS["LAN_IP"], "lan address: %r" % fb["lan_ip"]))
+
+    def password():
+        h = fb["shadow_root"].split(":")[1]
+        expect(h.startswith("$6$"), "no password set: %r" % fb["shadow_root"][:8])
+        r = subprocess.run(["openssl", "passwd", "-6", "-salt", h.split("$")[2], "-stdin"],
+                           input=IMAGE_SETTINGS["ROOT_PASSWORD"], capture_output=True, text=True)
+        expect(r.stdout.strip() == h, "the stored password is not the image's")
+    test("first start set the router password", password)
+
+    def wifi():
+        d = json.loads(fb["board"]).get("wlan", {}).get("defaults", {})
+        ssid = d.get("ssids", {}).get("all", {})
+        expect(d.get("country") == IMAGE_SETTINGS["COUNTRY"] and ssid.get("ssid") == IMAGE_SETTINGS["WIFI_SSID"] and
+               ssid.get("key") == IMAGE_SETTINGS["WIFI_KEY"] and ssid.get("encryption") == "psk2", "wlan defaults: %r" % d)
+    test("Wi-Fi settings wait for the radios", wifi)
+    test("kept across firmware upgrades",
+         lambda: expect("/usr/sbin/drover-router" in fb["keep"] and "/etc/init.d/drover" in fb["keep"],
+                        "sysupgrade -l:\n" + fb["keep"]))
+    test("voice from the phone gets the prelude", lambda: rt.check_prelude(net, 50001, 9001))
+
+    def report():
+        r = net.run("/etc/init.d/drover report")
+        expect("Drover is running." in r.stdout and "fixed since it started: 1" in r.stdout, r.stdout + r.stderr)
+    test("/etc/init.d/drover report", report)
+
+
+
+def run(rootfs_tar, image=False):
+    net = OpenWrt(rootfs_tar, image)
     results = []
 
     def test(name, fn):
@@ -223,144 +438,10 @@ def run(rootfs_tar):
         release = net.run("cat /etc/openwrt_release | grep DISTRIB_DESCRIPTION").stdout.strip()
         print("booted %s, LAN on %s" % (release, net.lan), flush=True)
 
-        out = {}
-
-        def install():
-            r = net.run("cd /root/drover && sh ./install.sh")
-            out["install"] = r.stdout + r.stderr
-            expect(r.returncode == 0 and "Drover is running" in r.stdout, "install.sh failed:\n" + out["install"])
-        test("install.sh installs and starts it", install)
-        test("installer found the LAN device (%s)" % net.lan,
-             lambda: expect("devices on %s" % net.lan in out.get("install", ""), out.get("install")))
-        test("service is enabled at boot", lambda: expect("S95drover" in net.run("ls /etc/rc.d").stdout, "no S95drover"))
-        test("kept across firmware upgrades",
-             lambda: expect("/usr/sbin/drover-router" in net.run("cat /etc/sysupgrade.conf").stdout, "not in sysupgrade.conf"))
-        test("rules only take the LAN's traffic",
-             lambda: expect('iifname != "%s"' % net.lan in (net.nft_table() or ""), net.nft_table()))
-        test("voice from the phone gets the prelude", lambda: rt.check_prelude(net, 50001, 9001))
-        test("other UDP is left alone", lambda: rt.check_untouched(
-            net, [{"sock": "v", "op": "send", "host": rt.SERVER, "port": 50002, "data": (b"z" * 100).hex()},
-                  {"sock": "v", "op": "recv"}], 50002, label="100-byte first packet"))
-
-        def log_levels():
-            log = net.run("logread -e drover").stdout
-            line = [l for l in log.splitlines() if "running:" in l]
-            expect(line and "daemon.info" in line[-1], "start message not logged as info:\n" + log)
-            expect("daemon.err" not in log, "errors in the log:\n" + log)
-        test("log lines are info, not errors", log_levels)
-
-        def report():
-            r = net.run("/etc/init.d/drover report")
-            expect("Drover is running." in r.stdout, r.stdout + r.stderr)
-            expect("fixed since it started: 1" in r.stdout, "counter not shown:\n" + r.stdout)
-            expect("sent the Drover prelude" in r.stdout, "no recent activity:\n" + r.stdout)
-        test("/etc/init.d/drover report", report)
-
-        def firewall_restart():
-            net.run("/etc/init.d/firewall restart", check=True)
-            expect(net.nft_table() is not None, "drover table gone after firewall restart")
-            rt.check_prelude(net, 50003, 9003)
-        test("firewall restart keeps it working", firewall_restart)
-
-        def service_restart():
-            pid = net.relay_pid()
-            net.run("/etc/init.d/drover restart", check=True)
-            net.wait_table(pid_not=pid)
-            rt.check_prelude(net, 50004, 9004)
-        test("service restart", service_restart)
-
-        def wait_mode(want_length, old_pid):
-            for _ in range(60):
-                t = net.nft_table()
-                if t and (("udp length 82" in t) == want_length) and net.relay_pid() not in ("", old_pid):
-                    return
-                time.sleep(0.25)
-            raise rt.Failure("mode change not applied:\n%s" % net.nft_table())
-
-        def uci_change():
-            # The way a user does it by hand...
-            pid = net.relay_pid()
-            net.run("uci set drover.main.mode=all && uci commit drover && /etc/init.d/drover reload", check=True)
-            wait_mode(False, pid)
-            # ...and the way LuCI's Save & Apply does it (a config.change event to procd).
-            pid = net.relay_pid()
-            net.run("uci set drover.main.mode=discord && uci commit drover && "
-                    "ubus call service event '{\"type\":\"config.change\",\"data\":{\"package\":\"drover\"}}'",
-                    check=True)
-            wait_mode(True, pid)
-        test("settings changed with uci apply right away", uci_change)
-
-        def crash():
-            pid = net.relay_pid()
-            net.run("kill -9 %s" % pid, check=True)
-            net.wait_table(pid_not=pid, timeout=20)
-            rt.check_prelude(net, 50005, 9005)
-        test("procd restarts it if it crashes", crash)
-
-        def stop():
-            net.run("/etc/init.d/drover stop", check=True)
-            net.wait_table(present=False)
-            expect(net.relay_pid() == "", "still running")
-            rt.check_untouched(net, [{"sock": "v", "op": "send", "host": rt.SERVER, "port": 50006,
-                                      "data": rt.discovery(9006).hex()},
-                                     {"sock": "v", "op": "recv"}], 50006, label="stopped")
-            net.run("/etc/init.d/drover start", check=True)
-            net.wait_table()
-        test("stop removes the rules, start brings them back", stop)
-
-        def reinstall():
-            net.run("uci set drover.main.verbose=1 && uci commit drover", check=True)
-            r = net.run("cd /root/drover && sh ./install.sh")
-            expect(r.returncode == 0, r.stdout + r.stderr)
-            expect(net.run("uci get drover.main.verbose").stdout.strip() == "1", "settings were overwritten")
-            rt.check_prelude(net, 50007, 9007)
-        test("running install.sh again updates it and keeps settings", reinstall)
-
-        def damaged():
-            net.run("cd /root/drover/bin && cp SHA256SUMS /tmp/sums.bak && "
-                    "h=$(sed -n 's/^\\([0-9a-f]*\\)  drover-router-x86_64$/\\1/p' SHA256SUMS) && "
-                    "sed -i \"s/$h/$(echo $h | tr 0-9a-e 1-9a-f0)/\" SHA256SUMS && ! grep -q $h SHA256SUMS", check=True)
-            r = net.run("cd /root/drover && sh ./install.sh")
-            net.run("cp /tmp/sums.bak /root/drover/bin/SHA256SUMS", check=True)
-            expect(r.returncode != 0 and "damaged" in r.stderr, "checksum mismatch not caught:\n" + r.stdout + r.stderr)
-            expect(net.relay_pid() != "", "a failed update stopped the running one")
-        test("a damaged download is refused", damaged)
-
-        def uninstall():
-            r = net.run("cd /root/drover && sh ./install.sh uninstall")
-            expect(r.returncode == 0 and "removed" in r.stdout, r.stdout + r.stderr)
-            expect(net.nft_table() is None, "table still there")
-            left = net.run("ls /usr/sbin/drover-router /etc/init.d/drover /etc/config/drover /etc/drover /etc/rc.d/S95drover 2>/dev/null").stdout
-            expect(left.strip() == "", "files left: " + left)
-            expect("drover" not in net.run("cat /etc/sysupgrade.conf").stdout, "sysupgrade.conf not cleaned")
-            rt.check_untouched(net, [{"sock": "v", "op": "send", "host": rt.SERVER, "port": 50008,
-                                      "data": rt.discovery(9008).hex()},
-                                     {"sock": "v", "op": "recv"}], 50008, label="uninstalled")
-        test("uninstall removes everything", uninstall)
-
-        def online_install():
-            # The one-line install a user pastes, served from a web server on the "internet" side.
-            # (Not "python -m http.server": it looks up its own name in DNS first, and there is no DNS here.)
-            code = ("import functools, http.server, socketserver\n"
-                    "socketserver.TCPServer.allow_reuse_address = True\n"
-                    "h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=%r)\n"
-                    "socketserver.TCPServer((%r, 8080), h).serve_forever()\n") % (ROUTER_DIR, rt.SERVER)
-            web = subprocess.Popen(["ip", "netns", "exec", NS_SERVER, sys.executable, "-I", "-c", code],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                time.sleep(1)
-                base = "http://%s:8080" % rt.SERVER
-                r = net.run("cd /tmp && wget -q -O- %s/install.sh | DROVER_BASE=%s sh" % (base, base))
-                expect(r.returncode == 0 and "downloading" in r.stdout and "Drover is running" in r.stdout,
-                       r.stdout + r.stderr)
-                rt.check_prelude(net, 50009, 9009)
-                r = net.run("cd /tmp && wget -q -O- %s/install.sh | sh -s -- uninstall" % base)
-                expect(r.returncode == 0 and "removed" in r.stdout, r.stdout + r.stderr)
-                expect(net.nft_table() is None, "table still there")
-            finally:
-                web.kill()
-                web.wait()
-        test("one-line install and uninstall, downloading", online_install)
+        if net.image:
+            image_tests(net, test)
+        else:
+            installer_tests(net, test)
     finally:
         net.down()
 
@@ -370,7 +451,8 @@ def run(rootfs_tar):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    args = [a for a in sys.argv[1:] if a != "--image"]
+    if len(args) != 1:
         print(__doc__)
         sys.exit(2)
-    sys.exit(run(sys.argv[1]))
+    sys.exit(run(args[0], image="--image" in sys.argv[1:]))
