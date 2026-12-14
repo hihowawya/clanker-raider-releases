@@ -1,0 +1,65 @@
+name: drover-router
+
+on:
+  push:
+    paths:
+      - "drover-router/**"
+      - ".github/workflows/drover-router.yml"
+  pull_request:
+    paths:
+      - "drover-router/**"
+      - ".github/workflows/drover-router.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: drover-router
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q nftables qemu-user-static
+          python3 -m pip install --user ziglang==0.17.1
+
+      - name: Build for this machine
+        run: make
+
+      - name: Simulated home network
+        run: sudo python3 tests/router_test.py build/drover-router
+
+      - name: Router binaries match the source
+        run: |
+          make -B cross ZIG="python3 -m ziglang"
+          (cd bin && sha256sum -c SHA256SUMS)
+          git diff --stat --exit-code -- bin
+
+      - name: Simulated home network with the MIPS router builds (qemu)
+        run: |
+          sudo DROVER_TEST_WRAP=qemu-mipsel-static python3 tests/router_test.py bin/drover-router-mipsel
+          sudo DROVER_TEST_WRAP=qemu-mips-static python3 tests/router_test.py bin/drover-router-mips
+
+      - name: Real OpenWrt (25.12 and 24.10)
+        run: |
+          for v in 25.12.6 24.10.8; do
+            base="https://downloads.openwrt.org/releases/$v/targets/x86/64"
+            f="/tmp/openwrt-$v-x86-64-rootfs.tar.gz"
+            curl -fsSL -o "$f" "$base/openwrt-$v-x86-64-rootfs.tar.gz"
+            curl -fsSL "$base/sha256sums" | grep " \*openwrt-$v-x86-64-rootfs.tar.gz\$" \
+              | awk -v f="$f" '{print $1"  "f}' | sha256sum -c -
+            sudo python3 tests/openwrt_test.py "$f"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: drover-router-bin
+          path: drover-router/bin/
