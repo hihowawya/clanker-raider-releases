@@ -115,9 +115,11 @@ Needs Linux with `curl`, `make`, GNU `awk`, `zstd` and `openssl`. The settings
 go in as OpenWrt board defaults (`/etc/board.d/99-drover-settings`), so they
 also come back after a reset to defaults. The image holds the passwords you
 give it: keep it private. On D-Link models that take OpenWrt from their own
-firmware page, the `factory.bin` image is the one to upload there; the script
-checks its D-Link signature, which OpenWrt's `dlink-sge-image` tool sometimes
-gets wrong, and signs it again if needed.
+firmware page, the `factory.bin` image is the one to upload there. Up to
+OpenWrt 25.12.6, the `dlink-sge-image` tool that makes it can leave its two
+D-Link signatures blank (all zeros, depending on the machine), and D-Link's page
+then refuses the file, so the script writes the signatures itself with
+`openssl` and checks the image.
 
 ## How it works
 

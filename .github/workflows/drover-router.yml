@@ -85,6 +85,19 @@ jobs:
             grep -q "squashfs-root/$f\$" files.txt || { echo "missing in the image: $f"; exit 1; }
           done
           ! grep -q "etc/board.d/99-drover-settings" files.txt
+          # The D-Link signing step alone: OpenWrt's own recovery image, encrypted by
+          # the ImageBuilder's tool and signed by the script, must come out exactly
+          # as OpenWrt's own factory image.
+          name=openwrt-25.12.6-ramips-mt7621-dlink_dir-853-a3-squashfs
+          base=https://downloads.openwrt.org/releases/25.12.6/targets/ramips/mt7621
+          mkdir /tmp/kat && cd /tmp/kat
+          curl -fsSLO "$base/$name-recovery.bin"
+          curl -fsSLO "$base/$name-factory.bin"
+          grep -E " \*$name-(recovery|factory)\.bin\$" /tmp/img-work/dl/sha256sums | sha256sum -c
+          "$ib/staging_dir/host/bin/dlink-sge-image" DIR-853 "$name-recovery.bin" signed.bin >/dev/null
+          sh "$GITHUB_WORKSPACE/drover-router/image/build-image.sh" --sign-dlink \
+            "$ib/staging_dir/host/bin/dlink-sge-image" DIR-853 signed.bin "$name-recovery.bin"
+          cmp signed.bin "$name-factory.bin"
 
       - uses: actions/upload-artifact@v4
         if: always()

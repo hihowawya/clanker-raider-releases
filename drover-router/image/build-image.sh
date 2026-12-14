@@ -32,6 +32,8 @@
 #
 # Only the first-start settings script, for tests:
 #   sh image/build-image.sh --write-defaults <file>
+# Only the D-Link signing step, for tests:
+#   sh image/build-image.sh --sign-dlink <dlink-sge-image> <model> <factory image> <recovery image>
 
 set -eu
 
@@ -97,10 +99,73 @@ write_defaults() {
 	} >"$1"
 }
 
+# D-Link's own firmware page only takes "factory" images that are encrypted and
+# signed with D-Link's key. OpenWrt makes them with dlink-sge-image, which up to
+# OpenWrt 25.12.6 never sets the signature length it hands to OpenSSL: depending
+# on what is left in memory, signing fails and the image gets two all-zero
+# signatures (half the time on one machine, every time on another), and D-Link's
+# page refuses it. (Fixed in firmware-utils by "dlink-sge-image: initialize the
+# signature length".) So the signatures are written here with openssl, with the
+# key the tool signs with, and the image is checked. The signatures are
+# deterministic: this gives the same image as the tool when its signing works.
+#
+# SHA-256 of the public key of the key dlink-sge-image signs with for the
+# DIR-853, DIR-867, DIR-878, DIR-882, DIR-1935, COVR-C1200 and COVR-P2500
+# ("key_legacy_pem" in its source; the tool's copy has the password 12345678).
+SGE_KEY_SHA256=ae65ece2ea6526e7c619c64857ae853543f6cb9a55d22f3a89f18edbef074ecc
+
+sign_dlink() { # dlink-sge-image model factory-image recovery-image
+	local tool="$1" model="$2" img="$3" plain="$4" t k f
+	t="$(mktemp -d)"
+	fail() { rm -rf "$t"; die "$(basename "$img"): $*"; }
+	case "$model" in
+	COVR-X1860* | DIR-X1860-B1* | DIR-X3260* | DIR-1260* | DIR-2150*) ;; # other keys: only checked below
+	*)
+		command -v openssl >/dev/null 2>&1 || fail "openssl is needed to sign it."
+		# The key, out of the tool itself (in the ImageBuilder, dlink-sge-image is
+		# a wrapper script and the program is .dlink-sge-image.bin).
+		cat "$tool" "$(dirname "$tool")/.$(basename "$tool").bin" 2>/dev/null | LC_ALL=C tr '\000' '\n' |
+			LC_ALL=C awk -v p="$t/key" '
+				$0 == "-----BEGIN RSA PRIVATE KEY-----" { n++; on = 1 }
+				on { print > (p n) }
+				$0 == "-----END RSA PRIVATE KEY-----" { on = 0; close(p n) }'
+		for k in "$t"/key*; do
+			[ -f "$k" ] && [ "$(openssl pkey -in "$k" -passin pass:12345678 -pubout -outform DER 2>/dev/null |
+				sha256sum | cut -d' ' -f1)" = "$SGE_KEY_SHA256" ] && break
+			k=""
+		done
+		[ -n "$k" ] && [ -f "$k" ] || fail "D-Link's signing key is not in $tool."
+		openssl pkey -in "$k" -passin pass:12345678 -pubout -out "$t/pub" 2>/dev/null || fail "reading D-Link's key failed."
+		# The header holds the SHA-512 of the plain image at byte 92 and of the
+		# encrypted one at byte 156; their signatures go at bytes 732 and 1244.
+		for f in 92:732 156:1244; do
+			dd if="$img" of="$t/md" bs=1 skip="${f%:*}" count=64 2>/dev/null
+			openssl pkeyutl -sign -inkey "$k" -passin pass:12345678 -pkeyopt digest:sha512 \
+				-in "$t/md" -out "$t/sig" 2>/dev/null && [ "$(wc -c <"$t/sig")" -eq 512 ] || fail "signing failed."
+			dd if="$t/sig" of="$img" bs=1 seek="${f#*:}" conv=notrunc 2>/dev/null
+			dd if="$img" of="$t/sig" bs=1 skip="${f#*:}" count=512 2>/dev/null
+			openssl pkeyutl -verify -pubin -inkey "$t/pub" -pkeyopt digest:sha512 \
+				-in "$t/md" -sigfile "$t/sig" >/dev/null 2>&1 || fail "its new signature does not verify."
+		done
+		;;
+	esac
+	# The tool's own check: the image decrypts to the recovery image, its
+	# checksums match, and both signatures verify with the model's key.
+	"$tool" "$model" "$img" "$t/plain" -d >"$t/log" 2>&1 && cmp -s "$t/plain" "$plain" &&
+		[ "$(grep -c 'verification success' "$t/log")" -eq 2 ] || fail "D-Link's signature does not verify."
+	rm -rf "$t"
+	say "$(basename "$img"): D-Link signature verified."
+}
+
 if [ "${1:-}" = "--write-defaults" ]; then
 	[ -n "${2:-}" ] || die "usage: sh build-image.sh --write-defaults <file>"
 	check_settings
 	write_defaults "$2"
+	exit 0
+fi
+if [ "${1:-}" = "--sign-dlink" ]; then
+	[ $# -eq 5 ] || die "usage: sh build-image.sh --sign-dlink <dlink-sge-image> <model> <factory image> <recovery image>"
+	sign_dlink "$2" "$3" "$4" "$5"
 	exit 0
 fi
 
@@ -183,29 +248,16 @@ say "Building the image for $PROFILE..."
 make -C "$IB" image PROFILE="$PROFILE" PACKAGES="$PACKAGES" FILES="$FILES" BIN_DIR="$OUT" EXTRA_IMAGE_NAME=drover \
 	>"$WORK/build.log" 2>&1 || { tail -n 30 "$WORK/build.log" >&2; die "the ImageBuilder failed (log: $WORK/build.log)."; }
 
-# D-Link's own firmware page only takes "factory" images that OpenWrt encrypts
-# and signs with dlink-sge-image. That tool sometimes writes a signature that
-# does not verify; D-Link's page would refuse such a file, so check it and make
-# it again from the unencrypted (recovery) image until it verifies.
+# D-Link's encrypted factory images (they start with "SHRS"): sign and check
+# them (see sign_dlink). The model is the name OpenWrt gives the tool, e.g.
+# DIR-853 for dlink_dir-853-a3.
 SGE="$IB/staging_dir/host/bin/dlink-sge-image"
 for factory in "$OUT"/*-squashfs-factory.bin; do
 	[ -f "$factory" ] && [ -x "$SGE" ] || continue
+	[ "$(dd if="$factory" bs=4 count=1 2>/dev/null)" = SHRS ] || continue
 	recovery="${factory%-factory.bin}-recovery.bin"
-	[ -f "$recovery" ] || continue
-	model="$(printf '%s' "${PROFILE#dlink_}" | sed 's/-[a-z][0-9]*$//' | tr 'a-z' 'A-Z')"
-	"$SGE" "$model" "$factory" "$WORK/sge-check" -d >"$WORK/sge.log" 2>&1 || continue
-	cmp -s "$WORK/sge-check" "$recovery" || continue # not an SGE image
-	n=0
-	while [ "$(grep -c 'verification success' "$WORK/sge.log")" -lt 2 ]; do
-		n=$((n + 1))
-		[ $n -le 20 ] || die "could not get a factory image whose signature verifies."
-		say "The factory image's signature did not verify; signing it again ($n)."
-		"$SGE" "$model" "$recovery" "$factory" >/dev/null 2>&1
-		"$SGE" "$model" "$factory" "$WORK/sge-check" -d >"$WORK/sge.log" 2>&1 || true
-		cmp -s "$WORK/sge-check" "$recovery" || echo "content mismatch" >"$WORK/sge.log"
-	done
-	say "$(basename "$factory"): D-Link signature verified."
-	rm -f "$WORK/sge-check" "$WORK/sge.log"
+	[ -f "$recovery" ] || die "$(basename "$factory"): no recovery image next to it to check it against."
+	sign_dlink "$SGE" "$(printf '%s' "${PROFILE#dlink_}" | sed 's/-[a-z][0-9]*$//' | tr 'a-z' 'A-Z')" "$factory" "$recovery"
 done
 
 (cd "$OUT" && rm -f sha256sums && sha256sum -- *.bin >SHA256SUMS)
