@@ -1,5 +1,6 @@
 UNAME := $(shell uname -s)
 CFLAGS ?= -O2 -Wall -Wextra
+.DEFAULT_GOAL := all
 
 ifeq ($(UNAME),Darwin)
 LIB := build/libdrover.dylib
