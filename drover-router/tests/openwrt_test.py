@@ -188,7 +188,24 @@ class OpenWrt:
                 break
             time.sleep(1)
         else:
-            raise RuntimeError("OpenWrt did not bring up lan, wan and its firewall:\n" + self.run("logread | tail -30").stdout)
+            raise RuntimeError("OpenWrt did not bring up lan, wan and its firewall:\n" +
+                               "".join(self.logs().splitlines(True)[-30:]))
+
+        # OpenWrt's logd also reads the kernel's messages from /proc/kmsg, which this
+        # container shares with the machine running it. When a program there reads them
+        # too (a system logger such as rsyslog), logd can lose the race for a message and
+        # then wait inside the kernel's read for the next one, answering no logread
+        # meanwhile. A real router has no second reader: give logd an empty kernel log.
+        self.run("mount -o bind /dev/null /proc/kmsg && /etc/init.d/log restart", check=True)
+        for _ in range(40):
+            try:
+                if self.run("logread >/dev/null 2>&1 && echo ok", timeout=10).stdout.strip() == "ok":
+                    break
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("OpenWrt's log did not come back after restarting logd")
 
         self.server = subprocess.Popen(["ip", "netns", "exec", NS_SERVER, sys.executable, "-I", rt.__file__,
                                         "--role", "server", self.server_log])
@@ -205,8 +222,15 @@ class OpenWrt:
             return []
         return [json.loads(line) for line in open(self.server_log) if line.strip()]
 
+    def logs(self, match=None):
+        """The router's log (only the lines with match), or a note if logread does not answer."""
+        try:
+            return self.run("logread" + (" -e '%s'" % match if match else ""), timeout=30).stdout
+        except subprocess.TimeoutExpired:
+            return "(logread did not answer within 30 s)\n"
+
     def relay_output(self):
-        return self.run("logread -e drover").stdout
+        return self.logs("drover")
 
     def nft_table(self):
         r = sh("nft", "list", "table", "ip", "drover", ns=NS_ROUTER, check=False)
@@ -261,14 +285,14 @@ def installer_tests(net, test):
               {"sock": "v", "op": "recv"}], 50002, label="100-byte first packet"))
 
     def log_levels():
-        log = net.run("logread -e drover").stdout
+        log = net.relay_output()
         line = [l for l in log.splitlines() if "running:" in l]
         expect(line and "daemon.info" in line[-1], "start message not logged as info:\n" + log)
         expect("daemon.err" not in log, "errors in the log:\n" + log)
     test("log lines are info, not errors", log_levels)
 
     def report():
-        r = net.run("/etc/init.d/drover report")
+        r = net.run("/etc/init.d/drover report", timeout=60)
         expect("Drover is running." in r.stdout, r.stdout + r.stderr)
         expect("fixed since it started: 1" in r.stdout, "counter not shown:\n" + r.stdout)
         expect("sent the Drover prelude" in r.stdout, "no recent activity:\n" + r.stdout)
@@ -384,8 +408,11 @@ def installer_tests(net, test):
 def image_tests(net, test):
     """A router that started from an image made by image/build-image.sh."""
     fb = net.first_boot
-    test("Drover started by itself on the first start",
-         lambda: expect(fb["drover_pid"] and fb["drover_table"], "not running after the first start:\n" + net.relay_output()))
+
+    def started():
+        if not (fb["drover_pid"] and fb["drover_table"]):
+            raise rt.Failure("not running after the first start:\n" + net.relay_output())
+    test("Drover started by itself on the first start", started)
     test("first start used the image's LAN address",
          lambda: expect(fb["lan_ip"].split("/")[0] == IMAGE_SETTINGS["LAN_IP"], "lan address: %r" % fb["lan_ip"]))
 
@@ -409,7 +436,7 @@ def image_tests(net, test):
     test("voice from the phone gets the prelude", lambda: rt.check_prelude(net, 50001, 9001))
 
     def report():
-        r = net.run("/etc/init.d/drover report")
+        r = net.run("/etc/init.d/drover report", timeout=60)
         expect("Drover is running." in r.stdout and "fixed since it started: 1" in r.stdout, r.stdout + r.stderr)
     test("/etc/init.d/drover report", report)
 
