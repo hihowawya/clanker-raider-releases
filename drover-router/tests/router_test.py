@@ -174,6 +174,9 @@ class Net:
     def relay_output(self):
         return open(self.relay_log).read() if self.relay_log else ""
 
+    def has_proc(self):
+        return sh("cat", "/proc/net/nf_conntrack", ns=NS_ROUTER, check=False).returncode == 0
+
     def has_netlink(self):
         r = sh(*(WRAP + [self.relay_bin, "--check"]), ns=NS_ROUTER, check=False)
         return "connection table: ctnetlink" in r.stdout
@@ -387,11 +390,11 @@ def run(relay_bin):
             net, [{"sock": "v", "op": "send", "host": SERVER, "port": 50008, "data": discovery(5001).hex()},
                   {"sock": "v", "op": "recv"}], 50008, label="relay stopped"))
 
-        netlink = net.has_netlink()
+        available = {"netlink": net.has_netlink(), "proc": net.has_proc()}
         for lookup in ("proc", "netlink"):
             name = "lookup=%s with drover-packet.bin: prelude is file, 0x00, 0x01" % lookup
-            if lookup == "netlink" and not netlink:
-                test(name, None, skip="no ctnetlink here")
+            if not available[lookup]:
+                test(name, None, skip="this kernel has no %s" % ("ctnetlink" if lookup == "netlink" else "/proc/net/nf_conntrack"))
                 continue
             net.start_relay("--packet", packet_file, "--lookup", lookup)
             test(name, lambda: check_prelude(net, 50009, 6000 + len(lookup), with_file=True))
