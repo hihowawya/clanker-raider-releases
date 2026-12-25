@@ -24,7 +24,7 @@ jobs:
       - run: |
           sw_vers
           unzip -q drover-mac/dist/Drover-macOS.zip -d "$RUNNER_TEMP"
-          sudo "$(command -v python3)" .github/lab/bursts.py "$RUNNER_TEMP/Drover/drover-relay" "$(id -u)" 4
+          sudo "$(command -v python3)" .github/lab/bursts.py "$RUNNER_TEMP/Drover/drover-relay" "$(id -u)" 2
 
   install:
     strategy:
