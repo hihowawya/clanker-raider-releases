@@ -65,8 +65,8 @@ jobs:
           mkdir -p ~/Desktop
           bash "drover-mac/Drover Diagnostics.command"
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && matrix.os == 'macos-26' }}
+        if: ${{ !cancelled() }}
         with:
-          name: Drover-macOS
+          name: Drover-macOS-${{ matrix.os }}
           # The inner zip keeps the installer's executable bit.
           path: drover-mac/build/Drover-macOS.zip
