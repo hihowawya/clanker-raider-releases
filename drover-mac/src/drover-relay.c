@@ -7,9 +7,9 @@
  * network path, but only for the start of each connection:
  *
  *   1. pf rules (in the anchor "com.apple/drover") hand the first packet of
- *      each of the user's UDP connections to public addresses on Discord's
- *      voice ports (19294-19344 and 50000-65535, as Discord documents them) to
- *      this relay, which asks pf (DIOCNATLOOK) where it was going.
+ *      each UDP connection to a public address on Discord's voice ports
+ *      (19294-19344 and, for the user's programs, 50000-65535; Discord documents
+ *      both) to this relay, which asks pf (DIOCNATLOOK) where it was going.
  *   2. When that packet is 74 bytes (Discord's voice "IP discovery" request),
  *      the relay first sends drover-packet.bin if present, then the bytes 0x00
  *      and 0x01, waits 50 ms, and only then sends the packet. This is what
@@ -32,7 +32,7 @@
  *                [--packet FILE] [--log FILE] [--verbose]
  *   drover-relay --no-pf --fixed-dest HOST:PORT ...    (tests: no pf, fixed target)
  *
- * --ports has to include 50000-65000, where the test packets go.
+ * --ports replaces 50000-65535. It has to include 50000-65000, where test packets go.
  */
 
 #include <arpa/inet.h>
@@ -76,8 +76,12 @@
 #define MAX_FILES 1024 /* launchd allows 256 unless asked */
 #define MAX_PACKET_FILE 65507
 #define MAX_LOG (2 << 20)
-/* Discord's voice UDP ports. --ports "1:52, 54:65535" widens it if needed. */
-#define DEFAULT_PORTS "19294:19344, 50000:65535"
+/* Discord's voice UDP ports. Hardly anything else sends to the first range, so the rules
+ * for it cover every program. --ports "1:52, 54:65535" widens the second if needed. */
+#define VOICE_PORTS "19294:19344"
+#define VOICE_FIRST_PORT 19294
+#define VOICE_PORT_COUNT 51
+#define DEFAULT_PORTS "50000:65535"
 /* Destinations that are never a voice server: private, loopback, link-local, multicast... */
 #define SKIP_NETS                                                                                                  \
     "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, "             \
@@ -128,7 +132,7 @@ static struct {
     int verbose;
     const char *packet_path;
     const char *log_path;
-    const char *ports;             /* pf port list, e.g. "1:52, 54:122" */
+    const char *ports;             /* pf port list, e.g. "1:52, 54:122", besides VOICE_PORTS */
     struct sockaddr_in fixed_dest; /* tests */
     int has_fixed_dest;
 } opt = {.port = DEFAULT_PORT, .uid = -1, .use_pf = 1, .direct = -1, .ports = DEFAULT_PORTS};
@@ -324,8 +328,12 @@ static int pfctl(const char *input, char *out, size_t outlen, int errors, const 
 }
 
 /*
- * The rules. The last one sends the user's packets to lo0, and there the rdr rule
- * turns them over to the relay.
+ * The rules. The last two send programs' packets to lo0, and there the rdr rule turns
+ * them over to the relay.
+ *
+ * pf cannot always tell whose packet it is: macOS 27 misses some sockets that are new
+ * while others are being connected, and then no "user = UID" matches. So on Discord's
+ * own ports the rule takes everything that is not known to be the relay's.
  *
  * In relay mode that goes for every packet: "keep state" repeats the rule for the
  * whole connection.
@@ -339,20 +347,21 @@ static int pfctl(const char *input, char *out, size_t outlen, int errors, const 
  */
 static void pf_rules(char *rules, size_t n)
 {
-    const char *match = "inet proto udp from any to ! <drover_skip> port";
+    const char *match = "inet proto udp from any to ! <drover_skip> port", *state = direct ? "no" : "keep";
     char own[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &own_public, own, sizeof(own));
     int len = snprintf(rules, n,
                        "table <drover_skip> const { " SKIP_NETS "%s%s }\n"
-                       "rdr pass on lo0 %s { %s } -> 127.0.0.1 port %d:%d\n",
+                       "rdr pass on lo0 %s { " VOICE_PORTS ", %s } -> 127.0.0.1 port %d:%d\n",
                        own_public.s_addr ? ", " : "", own_public.s_addr ? own : "", match, opt.ports, opt.port,
                        opt.port + nlisteners - 1);
     if (direct)
-        len += snprintf(rules + len, n - (size_t)len, "pass out on ! lo0 %s { %s } user 0 keep state\n", match,
-                        opt.ports);
+        len += snprintf(rules + len, n - (size_t)len,
+                        "pass out on ! lo0 %s { " VOICE_PORTS ", %s } user 0 keep state\n", match, opt.ports);
     snprintf(rules + len, n - (size_t)len,
-             "pass out on ! lo0 route-to (lo0 127.0.0.1) %s { %s } user %d %s state\n", match, opt.ports, opt.uid,
-             direct ? "no" : "keep");
+             "pass out on ! lo0 route-to (lo0 127.0.0.1) %s " VOICE_PORTS " user != 0 %s state\n"
+             "pass out on ! lo0 route-to (lo0 127.0.0.1) %s { %s } user %d %s state\n",
+             match, state, match, opt.ports, opt.uid, state);
 }
 
 /* Makes pf forget what it does with packets from this Mac to dest. States outlive
@@ -726,7 +735,7 @@ static uint32_t hash(const void *data, size_t len)
     return h;
 }
 
-/* Does pf keep sending our own packets back to us? */
+/* Did pf send us our own packet? Counts how often that happens in a row. */
 static int looping(struct flow *f, const void *data, size_t len, uint64_t now)
 {
     uint32_t h = hash(data, len);
@@ -734,7 +743,7 @@ static int looping(struct flow *f, const void *data, size_t len, uint64_t now)
     for (int i = 0; i < 8; i++)
         ours |= f->sent[i].at && f->sent[i].hash == h && now - f->sent[i].at < 200;
     f->loops = ours ? f->loops + 1 : 0;
-    return f->loops >= LOOP_MAX;
+    return f->loops;
 }
 
 static void send_up(struct flow *f, const void *data, size_t len)
@@ -834,9 +843,13 @@ static struct flow *new_flow(const struct sockaddr_in *client, const struct sock
 
 static void from_program(struct flow *f, const unsigned char *data, size_t len, uint64_t now)
 {
-    f->up++;
-    f->last = now;
     if (f->shared && looping(f, data, len, now)) {
+        if (f->loops == 1 && opt.verbose)
+            flow_log(f, "pf sent us our own packet");
+        if (f->loops < LOOP_MAX) { /* it did not know whose it was; that happens */
+            send_up(f, data, len);
+            return;
+        }
         /* pf still has a state for this connection from relay mode, or from an older
          * version, that sends everything here. If it is not that, give up. */
         pf_forget(&f->client, &f->dest);
@@ -845,6 +858,8 @@ static void from_program(struct flow *f, const unsigned char *data, size_t len, 
             use_mode(0, "pf sends the relay's own packets back to it");
         return;
     }
+    f->up++;
+    f->last = now;
     if (f->hold) {
         struct pkt *p = f->queued < QUEUE_MAX ? malloc(sizeof(*p) + len) : NULL;
         if (p) {
@@ -1028,11 +1043,14 @@ static void probe_wait(uint64_t until)
 
 static void probe_send(uint64_t now)
 {
-    /* Another port each time: a state from last time must not stand in for the rules. */
+    /* Another port each time: a state from last time must not stand in for the rules.
+     * The two ranges take turns. */
+    unsigned n = probe.count++;
     memset(&probe.to, 0, sizeof(probe.to));
     probe.to.sin_family = AF_INET;
     probe.to.sin_addr.s_addr = htonl(SELFTEST_ADDR);
-    probe.to.sin_port = htons((uint16_t)(SELFTEST_FIRST_PORT + probe.count++ % SELFTEST_PORTS));
+    probe.to.sin_port = htons((uint16_t)(n % 2 ? SELFTEST_FIRST_PORT + n / 2 % SELFTEST_PORTS
+                                               : VOICE_FIRST_PORT + n / 2 % VOICE_PORT_COUNT));
     if (sendto(probe.fd, "", 1, 0, (struct sockaddr *)&probe.to, sizeof(probe.to)) < 0) {
         if (!probe.offline++)
             rlog("no network connection (%s); the self-test waits for one", strerror(errno));

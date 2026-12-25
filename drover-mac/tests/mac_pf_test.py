@@ -88,6 +88,7 @@ class Internet(threading.Thread):
         self.down = False
         self.shut = set()  # the Mac's ports that get no answer
         self.bad_checksums = 0
+        self.ticks = []  # shows when this machine was too busy to do anything
         self.open_tunnel()
         self.start()
         threading.Thread(target=self.speak, daemon=True).start()
@@ -144,6 +145,7 @@ class Internet(threading.Thread):
     def speak(self):
         """The servers' end of the calls: a packet every 20 ms for whoever talks."""
         while True:
+            self.ticks.append(time.monotonic())
             for key, flow in list(self.flows.items()):
                 if key[1] != SILENT and time.monotonic() - flow.talking < 1:
                     flow.sent += 1
@@ -161,8 +163,8 @@ class Internet(threading.Thread):
         return {key[0]: flow for key, flow in list(self.flows.items()) if key[1:] == server}
 
 
-def user_socket():
-    os.seteuid(UID)
+def user_socket(uid=None):
+    os.seteuid(uid or UID)
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     finally:
@@ -226,17 +228,24 @@ class Call:
         spoken = [t for f in net.flows_to(self.server).values() for t, d in f.packets if d[:1] == b"V"]
         return longest_gap(sorted(spoken), start, end), longest_gap([t for t, _ in self.heard], start, end)
 
-    def check_gaps(self, name, start, limit=250):
+    def check_gaps(self, name, start):
         up, down = self.gaps(start)
-        return check(name, up < limit and down < limit, f"longest silence {up:.0f} ms up, {down:.0f} ms down")
+        machine = longest_gap(list(net.ticks), start, time.monotonic())
+        return check(name, max(up, down) < machine + 150,
+                     f"longest silence {up:.0f} ms up, {down:.0f} ms down; {machine:.0f} ms is the machine's own")
 
 
-def open_calls(ports):
+def open_calls(ports, timeout=3):
     """Discord opens many voice connections at once. True for each one that works."""
     calls = [Call(p) for p in ports]
     for c in calls:
         c.sock.sendto(DISCOVERY, c.server)
-    return [recv(c.sock, 3) == (b"\0\2" + DISCOVERY[2:], c.server) for c in calls]
+    return [recv(c.sock, timeout) == (b"\0\2" + DISCOVERY[2:], c.server) for c in calls]
+
+
+def missed(before):
+    """New calls whose first packet went to the server without the relay"""
+    return [key for key, flow in list(net.flows.items()) if key not in before and flow.blocked]
 
 
 class Relay:
@@ -263,7 +272,10 @@ class Relay:
         self.signal(signal.SIGCONT)
         self.process.terminate()
         code = self.process.wait(10)
-        print("".join("   | " + line for line in self.text().splitlines(True)), flush=True)
+        lines = self.text().splitlines(True)
+        if len(lines) > 100:
+            lines[20:-20] = ["...\n"]
+        print("".join("   | " + line for line in lines), flush=True)
         return code
 
 
@@ -329,6 +341,12 @@ def test_direct():
     answers.append(recv(s, 3)[0])
     check("a program that connects its socket", answers == [b"\0\2" + DISCOVERY[2:], b"E1"], answers)
 
+    other = Call(19343)
+    other.sock = user_socket(1)
+    check("another user's call connects", other.open())
+    first = other.flow() and len(other.flow().packets[0][1])
+    check("the relay opened it, too", first == 1, f"its first packet had {first} bytes" if first != 1 else "")
+
     s = user_socket()
     answers = []
     for i in range(3):
@@ -380,6 +398,24 @@ def test_direct():
     call = Call(19327)
     check("calls connect", call.open())
     check("through the relay", net.flows_to(call.server) and not call.flow())
+    relay.stop()
+
+
+def test_bursts(mode):
+    section(f"{mode} mode: 390 new connections, 13 at a time")
+    relay = Relay("--mode", mode, "--verbose")
+    check("the relay starts", relay.wait_for("ready:"))
+    before = set(net.flows)
+    failed = sum(open_calls(range(19310, 19323), 1).count(False) for _ in range(30))
+    check("all of them connect", not failed, f"{failed} failed" if failed else "")
+    check("none gets past the relay", not missed(before), missed(before) or "")
+    # On the other ports the relay depends on pf to know whose packet it is.
+    before = set(net.flows)
+    failed = sum(open_calls(range(50010, 50023), 1).count(False) for _ in range(30))
+    print(f"     on ports from 50000, {failed} of 390 failed, and {len(missed(before))} got past the relay")
+    text = relay.text()
+    print(f"     the relay opened {text.count('sent prelude')} calls and {text.count('] other')} other connections; "
+          f"its own packets came back to it {text.count('our own packet')} times")
     relay.stop()
 
 
@@ -501,6 +537,8 @@ def main():
         test_direct()
         test_unanswered()
         test_relay()
+        test_bursts("direct")
+        test_bursts("relay")
         if OLD_RELAY:
             test_update()
     section("result")

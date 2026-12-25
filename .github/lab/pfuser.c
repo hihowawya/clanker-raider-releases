@@ -60,9 +60,31 @@ static void noise(int kind)
     }
 }
 
+/* the relay's sockets: a program's address and port, connected, as root */
+static int relay_sender(void)
+{
+    int failed = 0, on = 1;
+    for (int i = 0; i < N; i++) {
+        struct sockaddr_in a = to(19294 + i % 51), me;
+        socklen_t l = sizeof(me);
+        int program = sock(), fd = sock();
+        connect(program, (struct sockaddr *)&a, sizeof(a)); /* to learn our address */
+        getsockname(program, (struct sockaddr *)&me, &l);
+        close(program);
+        me.sin_port = htons((unsigned short)(20000 + i % 20000));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+        failed += bind(fd, (struct sockaddr *)&me, sizeof(me)) || connect(fd, (struct sockaddr *)&a, sizeof(a)) ||
+                  send(fd, "", 1, 0) != 1;
+        close(fd);
+    }
+    return failed;
+}
+
 static int sender(int kind, int uid)
 {
     int failed = 0, fd = -1;
+    if (kind == 'r')
+        return relay_sender();
     if (kind != 'e' && setuid((uid_t)uid))
         _exit(2);
     for (int i = 0; i < N; i++) {
@@ -100,14 +122,14 @@ int main(int argc, char **argv)
 {
     int uid = argc > 1 ? atoi(argv[1]) : 0;
     const char *noises[] = {"nothing", "socket, close", "bind", "connect", "first send", "send from one socket", "like drover-relay"};
-    const char kinds[] = "nbke", *names[] = {"new socket each", "new, bound first", "one socket", "new, by seteuid"};
+    const char kinds[] = "nbker", *names[] = {"new socket each", "new, bound first", "one socket", "new, by seteuid", "relay's, as root"};
     if (uid < 1)
         return 2;
     setvbuf(stdout, NULL, _IONBF, 0);
     system("pfctl -E 2>/dev/null");
     printf("%-22s %-18s %8s %8s %8s %8s   failed\n", "root meanwhile", "user", "as user", "as root", "unknown", "other");
     for (int n = 0; n < 7; n++)
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < 5; k++) {
             pid_t p[2] = {0, 0};
             rules(uid, "/dev/null");
             for (int i = 0; n && i < 2; i++)
