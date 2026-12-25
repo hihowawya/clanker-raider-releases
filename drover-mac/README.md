@@ -28,7 +28,11 @@ extension, and Discord itself is left exactly as downloaded.
    `~/Applications` (drag it to the Dock in place of Discord); opening Discord any other way skips the proxy.
 
 To change the proxy, run the installer again or edit `~/Library/Application Support/Drover/drover.ini`.
+To update, run the new version's installer, then leave the voice channel and join it again.
 To remove everything, run the installer and click **Uninstall**.
+
+If voice cuts out, join a voice channel and run **Drover Diagnostics.command**. It checks where packets get lost and
+saves a report on the Desktop.
 
 ## The voice fix: drover-relay
 
@@ -37,18 +41,24 @@ breaks when re-signed: `/Applications/Discord.app` turns into a small updater st
 run, and a re-signed stub fails with "Installation paused". So the voice fix works at the network level
 instead:
 
-- `pf` rules (anchor `com.apple/drover`) send your user's outgoing UDP to public addresses on Discord's
+- `pf` rules (anchor `com.apple/drover`) hand your user's outgoing UDP to public addresses on Discord's
   voice ports (19294-19344 and 50000-65535) to `drover-relay`, a small service running as root.
-- For each new flow the relay looks up the real destination in pf's state table (`DIOCNATLOOK`). If the
+- For each new connection the relay looks up the real destination in pf's state table (`DIOCNATLOOK`). If the
   first packet is 74 bytes (Discord's voice IP discovery), it first sends `drover-packet.bin` (if present),
-  then `0x00` and `0x01`, waits 50 ms, then forwards the packet: the same as Drover on Windows.
-- All packets and replies are forwarded unchanged after that; to Discord, replies come from the voice server.
-- On start it checks itself by sending a test packet to 192.0.2.1 (a documentation-only address) as your
-  user; if that does not come back through pf, the installer removes the service again. It removes its pf
-  rules when it stops.
+  then `0x00` and `0x01`, waits 50 ms, then sends the packet: the same as Drover on Windows.
+- It sends these from Discord's own address and port. That opens a state in pf, and pf hands nothing that
+  belongs to a state to the relay. So from then on Discord and the voice server talk to each other directly,
+  and the relay cannot slow down or interrupt a call. This is **direct mode**.
+- If direct mode does not work on a Mac, or for a program that does not let others use its port, the relay
+  forwards every packet instead (**relay mode**).
+- On start it tests itself with packets to 192.0.2.1 (a documentation-only address) sent as your user. If they
+  do not come back through pf, the installer puts the previous version back, or removes the service.
+- It repeats the test every 10 seconds and loads its pf rules again if another program has removed them. It
+  removes them itself when it stops.
 
 Files: `/Library/Application Support/Drover/drover-relay`, `/Library/LaunchDaemons/local.drover.relay.plist`,
-log in `/Library/Logs/Drover/drover-relay.log`. `drover-relay-setup.sh status` shows whether it runs.
+log in `/Library/Logs/Drover/drover-relay.log`. `drover-relay-setup.sh status` shows whether it runs. The log
+says for each voice connection when it opened, how long it took the server to answer, and how it ended.
 
 ## Proxy passwords and re-signing
 
@@ -89,8 +99,9 @@ loads `libdrover.dylib` into Discord and its helper processes. The library hooks
 make          # build/libdrover.dylib, universal (arm64 + x86_64), on a Mac with Xcode Command Line Tools
 make test     # libdrover tests (injected; also on Linux as LD_PRELOAD) and drover-relay tests (no root needed)
 bash tests/mac_install_test.sh   # installer + launcher test with a fake hardened Discord.app (macOS)
+sudo python3 tests/mac_pf_test.py build/drover-relay "$(id -u)"   # calls through the real pf and a fake internet (macOS)
 make package  # build/Drover-macOS.zip
 ```
 
-GitHub Actions (`.github/workflows/drover-mac.yml`) runs all of this on Linux and macOS and uploads
-`Drover-macOS.zip` as a build artifact.
+GitHub Actions (`.github/workflows/drover-mac.yml`) runs all of this on Linux, macOS 26 and macOS 27, tests
+installing and updating the service (`tests/mac_setup_test.sh`), and uploads `Drover-macOS.zip` as a build artifact.

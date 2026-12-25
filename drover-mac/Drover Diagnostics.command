@@ -2,11 +2,39 @@
 # Collects what is needed to work out why Drover is not working, with
 # passwords hidden, into ~/Desktop/drover-report.txt.
 #
-# Best used like this: join a voice channel, wait until it fails, then run this.
+# Best used like this: join a voice channel, wait until it fails or cuts out, then
+# run this and stay in the channel until it is done.
 
 SUPPORT="$HOME/Library/Application Support/Drover"
 OUT="$HOME/Desktop/drover-report.txt"
+RELAY_LOG=/Library/Logs/Drover/drover-relay.log
 hide() { sed -E 's#(://[^:/@ ]*:)[^ ]*@#\1***@#g'; }
+
+# Where do packets get lost: on the way to the router, on the internet, or on the
+# way to the voice server? Five pings a second to each of them, for 30 seconds.
+connection_test() {
+    local dir name host router voice
+    dir=$(mktemp -d)
+    router=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+    voice=$(sed -n 's/.*\] voice .* -> \([0-9.]*\):.*/\1/p' "$RELAY_LOG" 2>/dev/null | tail -n 1)
+    for name in "router $router" "internet 1.1.1.1" "voice-server $voice"; do
+        host=${name#* }
+        [ -n "$host" ] && ping -n -i 0.2 -c 150 "$host" >"$dir/${name%% *}" 2>&1 &
+    done
+    wait
+    for name in router internet voice-server; do
+        [ -f "$dir/$name" ] && printf '%-13s ' "$name" && awk '
+            /timeout/ { lost++; if (++run > worst) worst = run }
+            /time=/ { run = 0; answers++; split($0, a, "time="); if (a[2] + 0 > slowest) slowest = a[2] + 0
+                      if (a[2] + 0 > 100) late++ }
+            END { if (!answers) print "does not answer pings (some never do)"
+                  else printf "%d of 150 lost, longest outage %.1f s, slowest answer %.0f ms, %d over 100 ms\n",
+                      lost, worst * 0.2, slowest, late }' "$dir/$name"
+    done
+    rm -rf "$dir"
+}
+
+echo "This takes about a minute. If voice cuts out, stay in the voice channel meanwhile."
 
 {
     echo "== Mac"
@@ -38,7 +66,13 @@ hide() { sed -E 's#(://[^:/@ ]*:)[^ ]*@#\1***@#g'; }
 
     echo; echo "== Voice fix service (drover-relay)"
     if launchctl print system/local.drover.relay >/dev/null 2>&1; then echo "running"; else echo "NOT running"; fi
-    tail -n 60 /Library/Logs/Drover/drover-relay.log 2>&1
+    "/Library/Application Support/Drover/drover-relay" --version 2>&1
+    tail -n 150 "$RELAY_LOG" 2>&1
+
+    echo; echo "== Connection"
+    system_profiler SPAirPortDataType 2>/dev/null |
+        awk '/Other Local Wi-Fi Networks/ { exit } /PHY Mode|Channel:|Signal \/ Noise|Transmit Rate/'
+    connection_test
 
     echo; echo "== Running Discord processes"
     ps -axww -o pid=,command= | grep -i '[d]iscord' | hide | cut -c1-400

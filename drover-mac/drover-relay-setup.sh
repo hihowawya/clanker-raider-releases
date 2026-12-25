@@ -6,6 +6,9 @@
 #   drover-relay-setup.sh install UID RELAY_BINARY [PACKET_FILE]
 #   drover-relay-setup.sh uninstall
 #   drover-relay-setup.sh status
+#
+# A relay that does not pass its self-test on this Mac is removed again, and the
+# one that was there before is put back.
 
 set -u
 
@@ -21,13 +24,28 @@ die() { echo "drover-relay-setup: $*" >&2; exit 1; }
 
 stop_daemon() {
     launchctl bootout "system/$LABEL" 2>/dev/null
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
+    for _ in $(seq 20); do
         launchctl print "system/$LABEL" >/dev/null 2>&1 || break
         sleep 0.5
     done
     /sbin/pfctl -a com.apple/drover -F all >/dev/null 2>&1
     return 0
 }
+
+# Starts the installed relay. Succeeds once it logs one of the given messages.
+start_daemon() { # extended regular expression
+    local size
+    size=$(($(wc -c <"$LOG")))
+    launchctl bootstrap system "$PLIST" || return 1
+    for _ in $(seq 40); do
+        sleep 0.5
+        [ "$(($(wc -c <"$LOG")))" -ge "$size" ] || size=0 # it started a new log
+        tail -c "+$((size + 1))" "$LOG" | grep -qE "$1" && return 0
+    done
+    return 1
+}
+
+remove_files() { rm -f "$PLIST" "$BIN" "$PACKET"; }
 
 case "${1:-}" in
 install)
@@ -36,20 +54,26 @@ install)
     [[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -gt 0 ] || die "bad uid: $uid"
     [ -f "$src" ] || die "relay binary not found: $src"
 
+    old=$(mktemp -d) || die "cannot create a temporary folder"
+    trap 'rm -rf "$old"' EXIT
+    for f in "$PLIST" "$BIN" "$PACKET"; do
+        [ -f "$f" ] && cp -p "$f" "$old/"
+    done
+
     stop_daemon
+    remove_files
     mkdir -p "$DIR" "$LOGDIR"
     chown root:wheel "$DIR" "$LOGDIR"
     chmod 755 "$DIR" "$LOGDIR"
     install -m 755 -o root -g wheel "$src" "$BIN"
     xattr -c "$BIN" 2>/dev/null
-    rm -f "$PACKET"
     if [ -n "$packet" ] && [ -f "$packet" ]; then
         install -m 644 -o root -g wheel "$packet" "$PACKET"
     fi
     : >>"$LOG"
     chmod 644 "$LOG"
 
-    cat >"$PLIST" <<EOF
+    cat >"$PLIST" <<EOF_PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -65,35 +89,46 @@ install)
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>5</integer>
+    <key>ProcessType</key><string>Interactive</string>
 </dict>
 </plist>
-EOF
+EOF_PLIST
     chown root:wheel "$PLIST"
     chmod 644 "$PLIST"
-    launchctl bootstrap system "$PLIST" || die "launchctl bootstrap failed"
-    sleep 6
-    tail -n 5 "$LOG"
-    if ! tail -n 20 "$LOG" | grep -q "self-test ok"; then
-        # Never leave redirect rules behind that nothing answers.
-        stop_daemon
-        rm -f "$PLIST"
-        die "relay self-test did not pass, so it was removed again; see $LOG"
+
+    if start_daemon '\] ready: '; then
+        tail -n 5 "$LOG"
+        echo "$("$BIN" --version) installed and running"
+        exit 0
     fi
-    echo "drover-relay installed and running"
+    # Never leave redirect rules behind that nothing answers.
+    tail -n 10 "$LOG" >&2
+    stop_daemon
+    remove_files
+    if [ -f "$old/$LABEL.plist" ] && [ -f "$old/drover-relay" ]; then
+        cp -p "$old/$LABEL.plist" "$PLIST"
+        cp -p "$old/drover-relay" "$BIN"
+        [ -f "$old/drover-packet.bin" ] && cp -p "$old/drover-packet.bin" "$PACKET"
+        # Version 0.2.0 only logs the second one.
+        start_daemon '\] ready: |self-test ok' || die "neither the new relay nor the old one works; see $LOG"
+        die "the new relay did not pass its self-test, so the old one is back; see $LOG"
+    fi
+    die "relay self-test did not pass, so it was removed again; see $LOG"
     ;;
 uninstall)
     [ "$(id -u)" = 0 ] || die "must run as root"
     stop_daemon
-    rm -f "$PLIST" "$BIN" "$PACKET"
+    remove_files
     rmdir "$DIR" 2>/dev/null
     echo "drover-relay removed"
     ;;
 status)
     if launchctl print "system/$LABEL" >/dev/null 2>&1; then echo running; else echo "not running"; fi
+    [ -x "$BIN" ] && "$BIN" --version
     [ -f "$LOG" ] && tail -n 10 "$LOG"
     ;;
 *)
-    sed -n '2,9p' "$0"
+    sed -n '2,12p' "$0"
     exit 2
     ;;
 esac

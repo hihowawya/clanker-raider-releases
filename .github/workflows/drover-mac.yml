@@ -29,23 +29,35 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # the pf test also builds the first relay
-      - name: Build universal libdrover.dylib
+      - name: Build libdrover.dylib and drover-relay, universal
         run: |
           make -C drover-mac
-          lipo -info drover-mac/build/libdrover.dylib
-          lipo drover-mac/build/libdrover.dylib -verify_arch arm64 x86_64
+          for f in libdrover.dylib drover-relay; do
+            lipo -archs "drover-mac/build/$f" | tr ' ' '\n' | sort | xargs | grep -x 'arm64 x86_64'
+          done
       - name: Load check (diagnostics)
         run: bash drover-mac/tests/mac_load_check.sh
       - name: Test the library with DYLD_INSERT_LIBRARIES
         run: make -C drover-mac test
+      - name: Build relay version 0.2.0, to update from
+        run: |
+          mkdir "$RUNNER_TEMP/old"
+          git show 39eb8d5:drover-mac/src/drover-relay.c >"$RUNNER_TEMP/old/drover-relay.c"
+          git show 39eb8d5:drover-mac/drover-relay-setup.sh >"$RUNNER_TEMP/old/drover-relay-setup.sh"
+          clang -O2 -o "$RUNNER_TEMP/old/drover-relay" "$RUNNER_TEMP/old/drover-relay.c"
       - name: Test the relay with the real pf and a fake internet
         run: |
-          old="$RUNNER_TEMP/drover-relay-0.2.0"
-          git show 39eb8d5:drover-mac/src/drover-relay.c >"$old.c"
-          clang -O2 -o "$old" "$old.c"
-          sudo "$(command -v python3)" drover-mac/tests/mac_pf_test.py drover-mac/build/drover-relay "$(id -u)" "$old"
+          sudo "$(command -v python3)" drover-mac/tests/mac_pf_test.py drover-mac/build/drover-relay "$(id -u)" \
+            "$RUNNER_TEMP/old/drover-relay"
+      - name: Test installing, updating and removing the relay service
+        if: ${{ !cancelled() }}
+        run: sudo bash drover-mac/tests/mac_setup_test.sh "$(id -u)" "$RUNNER_TEMP/old"
       - name: Test installer and launcher
         run: bash drover-mac/tests/mac_install_test.sh
+      - name: Try the diagnostics
+        run: |
+          mkdir -p ~/Desktop
+          bash "drover-mac/Drover Diagnostics.command"
       - name: Package
         run: make -C drover-mac package
       - uses: actions/upload-artifact@v4

@@ -87,6 +87,8 @@ EOF
     fi
 }
 
+relay_running() { launchctl print system/local.drover.relay >/dev/null 2>&1; }
+
 relay_setup() { # install|uninstall
     local setup="$HERE/drover-relay-setup.sh" bin=""
     [ -f "$setup" ] || return 1
@@ -98,9 +100,6 @@ relay_setup() { # install|uninstall
     for bin in "$HERE/drover-relay" "$HERE/build/drover-relay" ""; do
         [ -n "$bin" ] && [ -f "$bin" ] && break
     done
-    if [ -z "$bin" ] && [ -f "$HERE/src/drover-relay.c" ] && command -v clang >/dev/null; then
-        make -C "$HERE" build/drover-relay >/dev/null && bin="$HERE/build/drover-relay"
-    fi
     [ -n "$bin" ] || return 1
     as_root "bash $(printf '%q' "$setup") install $(id -u) $(printf '%q' "$bin") $(printf '%q' "$SUPPORT/drover-packet.bin")"
 }
@@ -173,12 +172,14 @@ uninstall() {
 
 install() {
     local lib="" app ok=() proxy_only=() failed=()
+    # In a copy of the source, whatever is in build/ may be older than that.
+    if [ -f "$HERE/src/drover-relay.c" ] && xcode-select -p >/dev/null 2>&1 && ! make -C "$HERE" >/dev/null; then
+        say "Drover could not be built. Download Drover-macOS.zip instead."
+        exit 1
+    fi
     for lib in "$HERE/libdrover.dylib" "$HERE/build/libdrover.dylib" ""; do
         [ -n "$lib" ] && [ -f "$lib" ] && break
     done
-    if [ -z "$lib" ] && [ -f "$HERE/src/drover.c" ] && command -v clang >/dev/null; then
-        make -C "$HERE" >/dev/null && lib="$HERE/build/libdrover.dylib"
-    fi
     if [ -z "$lib" ] || [ ! -f "$HERE/drover-launch" ]; then
         say "libdrover.dylib or drover-launch is missing next to the installer. Download the whole Drover folder again."
         exit 1
@@ -206,7 +207,10 @@ install() {
         if [ "$relay_ok" = 1 ]; then
             say "Drover is installed (Direct mode).
 
-The voice fix runs in the background and starts with your Mac. Open Discord the usual way; there is nothing else to do."
+The voice fix runs in the background and starts with your Mac. Open Discord the usual way; there is nothing else to do. If you are in a voice channel now, leave it and join it again."
+        elif [ "$RELAY" = 1 ] && relay_running; then
+            say "Nothing has changed: the Drover voice fix that was there before is still running. Either the password prompt was cancelled, or the new version failed its self-test on this Mac (see /Library/Logs/Drover/drover-relay.log)."
+            exit 1
         elif [ "$RELAY" = 1 ]; then
             say "The Drover voice fix could not be installed (the password prompt was cancelled, or the service failed its self-test; see /Library/Logs/Drover/drover-relay.log). Run the installer again."
             exit 1
@@ -237,7 +241,7 @@ The voice fix runs in the background for any Discord."
     elif [ "$RELAY" = 1 ]; then
         msg="$msg
 
-The voice fix could not be installed (password prompt cancelled, or see /Library/Logs/Drover/drover-relay.log). Run the installer again to retry."
+The voice fix could not be installed or updated (password prompt cancelled, or see /Library/Logs/Drover/drover-relay.log). Run the installer again to retry."
     fi
     if [ ${#proxy_only[@]} -gt 0 ] && printf '%s' "$PROXY" | grep -q '@'; then
         msg="$msg

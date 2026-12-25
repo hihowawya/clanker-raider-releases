@@ -4,6 +4,7 @@ interface leads to voice servers, past an ISP that blocks every connection whose
 first packet is Discord's 74-byte voice request.
 
     sudo python3 tests/mac_pf_test.py build/drover-relay UID [older drover-relay]
+    sudo python3 tests/mac_pf_test.py installed UID    the service that runs already
 
 UID is an ordinary user, whose sockets stand in for Discord's.
 """
@@ -402,17 +403,36 @@ def test_update():
     run("/sbin/pfctl", "-X", token)
 
 
+def test_installed():
+    global relay_log
+    relay_log = "/Library/Logs/Drover/drover-relay.log"
+    section("the installed service")
+    call = Call(19350)
+    check("a call connects", call.open())
+    check("and goes direct", call.flow() is not None)
+    call.talk()
+    start = time.monotonic()
+    opened = open_calls(range(19310, 19323))
+    time.sleep(1)
+    check("13 more connections at once", all(opened), opened if not all(opened) else "")
+    call.check_gaps("and the call does not notice", start)
+    call.talking = False
+
+
 def main():
     global RELAY, UID, OLD_RELAY, net
     RELAY, UID = os.path.abspath(sys.argv[1]), int(sys.argv[2])
     OLD_RELAY = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else None
     net = Internet()
-    section("without Drover")
-    check("the ISP blocks calls", not Call(19300).open(1))
-    test_direct()
-    test_relay()
-    if OLD_RELAY:
-        test_update()
+    if sys.argv[1] == "installed":
+        test_installed()
+    else:
+        section("without Drover")
+        check("the ISP blocks calls", not Call(19300).open(1))
+        test_direct()
+        test_relay()
+        if OLD_RELAY:
+            test_update()
     section("result")
     check("no damaged packets", not net.bad_checksums, net.bad_checksums)
     print(f"\n{failures} test(s) FAILED" if failures else "\nall pf tests passed")
