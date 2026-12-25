@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Many bursts of new connections in both modes, with a VPN, and with the Mac's firewall on.
 
-    sudo python3 .github/lab/bursts.py UID ROUNDS
+    sudo python3 .github/lab/bursts.py RELAY UID ROUNDS
 """
 import os
 import sys
@@ -9,8 +9,7 @@ import sys
 sys.path.insert(0, "drover-mac/tests")
 import mac_pf_test as t
 
-t.RELAY, t.UID = os.path.abspath("drover-mac/build/drover-relay"), int(sys.argv[1])
-rounds = int(sys.argv[2])
+t.RELAY, t.UID, rounds = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 t.net = t.Internet()
 t.net.like_vpn()
 for i in range(rounds):
@@ -34,3 +33,4 @@ for mode in "direct", "relay":
 for option in reversed(options):
     print(t.run(FIREWALL, option, "off").strip())
 print(f"{t.failures} failures")
+sys.exit(1 if t.failures else 0)

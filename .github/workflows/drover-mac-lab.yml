@@ -23,9 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sw_vers
-          mkdir -p drover-mac/build
-          clang -O2 -Wall -Wextra -Werror -o drover-mac/build/drover-relay drover-mac/src/drover-relay.c
-          sudo "$(command -v python3)" .github/lab/bursts.py "$(id -u)" 5
+          unzip -q drover-mac/dist/Drover-macOS.zip -d "$RUNNER_TEMP"
+          sudo "$(command -v python3)" .github/lab/bursts.py "$RUNNER_TEMP/Drover/drover-relay" "$(id -u)" 4
 
   install:
     strategy:

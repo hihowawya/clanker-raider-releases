@@ -64,6 +64,10 @@ jobs:
         run: |
           mkdir -p ~/Desktop
           bash "drover-mac/Drover Diagnostics.command"
+      - name: Is dist/Drover-macOS.zip this version?
+        run: |
+          unzip -q drover-mac/dist/Drover-macOS.zip -d "$RUNNER_TEMP/dist"
+          diff <("$RUNNER_TEMP/dist/Drover/drover-relay" --version) <(drover-mac/build/drover-relay --version)
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

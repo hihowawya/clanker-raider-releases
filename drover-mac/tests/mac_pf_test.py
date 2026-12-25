@@ -471,6 +471,7 @@ def test_unanswered():
     check("if that does not help, back to direct mode", relay.wait_for("ready: calls go directly", 10, 2))
     net.down = False
     check("calls connect again", Call(19340).open())
+    net.shut.clear()  # later sockets may get the same ports
     relay.stop()
 
 
