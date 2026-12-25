@@ -1,10 +1,12 @@
-# Only runs when .github/lab changes. Opens thousands of voice connections, to find rare failures of drover-relay.
+# Opens thousands of voice connections, to find rare failures of drover-relay, and runs the README's install command on a
+# new Mac. Only runs when these tests change, or the zip that the command downloads.
 name: Drover lab
 
 on:
   push:
     paths:
       - ".github/lab/**"
+      - "drover-mac/dist/**"
 
 permissions:
   contents: read
@@ -24,3 +26,17 @@ jobs:
           mkdir -p drover-mac/build
           clang -O2 -Wall -Wextra -Werror -o drover-mac/build/drover-relay drover-mac/src/drover-relay.c
           sudo "$(command -v python3)" .github/lab/bursts.py "$(id -u)" 5
+
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers
+          version=$(sed -n 's/^#define RELAY_VERSION "\(.*\)"/\1/p' drover-mac/src/drover-relay.c)
+          bash .github/lab/install_command.sh drover-mac/README.md "$version"
