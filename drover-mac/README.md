@@ -47,10 +47,11 @@ instead:
   first packet is 74 bytes (Discord's voice IP discovery), it first sends `drover-packet.bin` (if present),
   then `0x00` and `0x01`, waits 50 ms, then sends the packet: the same as Drover on Windows.
 - It sends these from Discord's own address and port. That opens a state in pf, and pf hands nothing that
-  belongs to a state to the relay. So from then on Discord and the voice server talk to each other directly,
-  and the relay cannot slow down or interrupt a call. This is **direct mode**.
+  belongs to a state to the relay. So from the voice server's first answer on, Discord and the server talk to
+  each other directly, and the relay cannot slow down or interrupt a call. This is **direct mode**.
 - If direct mode does not work on a Mac, or for a program that does not let others use its port, the relay
-  forwards every packet instead (**relay mode**).
+  forwards every packet instead (**relay mode**). It also tries the other mode when three new voice connections
+  in a row get no answer, and direct mode again when the Mac is on another network.
 - On start it tests itself with packets to 192.0.2.1 (a documentation-only address) sent as your user. If they
   do not come back through pf, the installer puts the previous version back, or removes the service.
 - It repeats the test every 10 seconds and loads its pf rules again if another program has removed them. It
@@ -58,7 +59,7 @@ instead:
 
 Files: `/Library/Application Support/Drover/drover-relay`, `/Library/LaunchDaemons/local.drover.relay.plist`,
 log in `/Library/Logs/Drover/drover-relay.log`. `drover-relay-setup.sh status` shows whether it runs. The log
-says for each voice connection when it opened, how long it took the server to answer, and how it ended.
+says for each voice connection when it opened, whether the server answered, and how it ended.
 
 ## Proxy passwords and re-signing
 

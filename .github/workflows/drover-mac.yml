@@ -39,6 +39,8 @@ jobs:
         run: bash drover-mac/tests/mac_load_check.sh
       - name: Test the library with DYLD_INSERT_LIBRARIES
         run: make -C drover-mac test
+      - name: Package
+        run: make -C drover-mac package
       - name: Build relay version 0.2.0, to update from
         run: |
           mkdir "$RUNNER_TEMP/old"
@@ -49,7 +51,7 @@ jobs:
         run: |
           sudo "$(command -v python3)" drover-mac/tests/mac_pf_test.py drover-mac/build/drover-relay "$(id -u)" \
             "$RUNNER_TEMP/old/drover-relay"
-      - name: Test installing, updating and removing the relay service
+      - name: Test installing, updating and removing Drover
         if: ${{ !cancelled() }}
         run: sudo bash drover-mac/tests/mac_setup_test.sh "$(id -u)" "$RUNNER_TEMP/old"
       - name: Test installer and launcher
@@ -58,8 +60,6 @@ jobs:
         run: |
           mkdir -p ~/Desktop
           bash "drover-mac/Drover Diagnostics.command"
-      - name: Package
-        run: make -C drover-mac package
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'macos-26'
         with:
