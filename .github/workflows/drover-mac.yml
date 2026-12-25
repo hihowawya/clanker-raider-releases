@@ -19,9 +19,16 @@ jobs:
         run: make -C drover-mac test
 
   macos:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-26] # xcode-27 is macOS 27
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the pf test also builds the first relay
       - name: Build universal libdrover.dylib
         run: |
           make -C drover-mac
@@ -31,11 +38,18 @@ jobs:
         run: bash drover-mac/tests/mac_load_check.sh
       - name: Test the library with DYLD_INSERT_LIBRARIES
         run: make -C drover-mac test
+      - name: Test the relay with the real pf and a fake internet
+        run: |
+          old="$RUNNER_TEMP/drover-relay-0.2.0"
+          git show 39eb8d5:drover-mac/src/drover-relay.c >"$old.c"
+          clang -O2 -o "$old" "$old.c"
+          sudo "$(command -v python3)" drover-mac/tests/mac_pf_test.py drover-mac/build/drover-relay "$(id -u)" "$old"
       - name: Test installer and launcher
         run: bash drover-mac/tests/mac_install_test.sh
       - name: Package
         run: make -C drover-mac package
       - uses: actions/upload-artifact@v4
+        if: matrix.os == 'macos-26'
         with:
           name: Drover-macOS
           # The inner zip keeps the installer's executable bit.
