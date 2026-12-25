@@ -15,15 +15,15 @@
  *      the relay first sends drover-packet.bin if present, then the bytes 0x00
  *      and 0x01, waits 50 ms, and only then sends the packet. This is what
  *      Drover does on Windows. Other first packets are sent on at once.
- *   3. The relay sends all of that from the program's own address and port. A
- *      second pf rule opens a state for it, and packets that match a state are
- *      not handed to the relay any more. So already the first answer goes to
- *      Discord itself, and from then on nothing the relay does (or fails to do)
- *      can delay or interrupt a call.
+ *   3. The relay sends all of that from the program's own address and port,
+ *      through a raw socket. A second pf rule opens a state for it, and packets
+ *      that match a state are not handed to the relay any more. So already the
+ *      first answer goes to Discord itself, and from then on nothing the relay
+ *      does (or fails to do) can delay or interrupt a call.
  *
  * That is direct mode. The relay tests it before using it. If it does not work
- * on this Mac, or for a program whose port cannot be shared, the relay stays in
- * the path and forwards every packet from a port of its own (relay mode).
+ * on this Mac, the relay stays in the path and forwards every packet from a port
+ * of its own (relay mode).
  *
  * pf rules can disappear while the relay runs (other firewall or VPN programs
  * flush them), and then voice stops connecting. The relay sends itself a test
@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -52,6 +53,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -77,9 +79,9 @@
 #define MAX_FILES 1024 /* launchd allows 256 unless asked */
 #define MAX_PACKET_FILE 65507
 #define MAX_LOG (2 << 20)
-/* The UDP ports of Discord's voice servers. Hardly anything else sends there, so the rules
- * for them cover every program. Discord may use DEFAULT_PORTS, too, but so may anyone: there
- * the rules only cover the user's programs. --ports "1:52, 54:65535" widens that if needed. */
+/* The UDP ports of Discord's voice servers. Little else sends there (Google Meet does), so the
+ * rules for them cover every program. Discord may use DEFAULT_PORTS, too, but so may anyone:
+ * there the rules only cover the user's programs. --ports "1:52, 54:65535" widens that. */
 #define VOICE_PORTS "19294:19344, 50000:50100"
 #define DEFAULT_PORTS "50000:65535"
 /* Destinations that are never a voice server: private, loopback, link-local, multicast... */
@@ -147,15 +149,13 @@ struct pkt {
     unsigned char data[];
 };
 
-/* A program's connection. Its first packets come through the relay, the rest only
- * if it could not be handed over. */
+/* A program's connection. In direct mode, only its first packets come through the relay. */
 struct flow {
     int used;
     struct sockaddr_in client; /* the program's socket, as seen on lo0 */
     struct sockaddr_in dest;   /* where it was sending to */
     int listener;              /* the listener its packets arrive on */
-    int fd;                    /* our socket towards dest, -1 once handed over */
-    int shared;                /* fd uses the program's own address and port */
+    int fd;                    /* relay mode: our socket towards dest */
     int voice;                 /* started with an IP discovery request */
     unsigned long up, down;    /* packets that came through the relay */
     struct pkt *queue, **queue_end;
@@ -164,7 +164,7 @@ struct flow {
     uint64_t opened, last, sent_at;
     uint64_t hold;      /* the prelude is out; keep the program's packets until then */
     uint64_t answer_by; /* the voice server should have answered by then */
-    /* the last packets we sent from a shared port, see looping() */
+    /* direct mode: the last packets we sent, see looping() */
     struct {
         uint32_t hash;
         uint64_t at;
@@ -184,6 +184,7 @@ static int direct;     /* direct mode is on */
 static int reaches;    /* programs get what we pass on to them, so relay mode can work */
 static int unanswered; /* new calls in a row that the voice servers did not answer */
 static struct in_addr own_public; /* this Mac's address, if it is a public one */
+static int raw_fd = -1; /* direct mode sends through this */
 static int pf_fd = -1;
 static char pf_token[64];
 static volatile sig_atomic_t stop;
@@ -645,35 +646,63 @@ static void mark_socket(int fd)
 #endif
 }
 
-/* A socket with the program's own address and port, connected to dest. This works
- * next to a socket that is bound to the port alone, which is how Discord's are. If
- * the program connected its own socket to dest, macOS answers EADDRINUSE. */
-static int open_shared(const struct sockaddr_in *client, const struct sockaddr_in *dest)
+static int open_raw(void)
 {
-    int fd = new_socket(), on = 1;
-    if (fd < 0)
+    int on = 1, size = 1 << 17;
+    raw_fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (raw_fd < 0 || setsockopt(raw_fd, IPPROTO_IP, IP_HDRINCL, &on, sizeof(on)))
         return -1;
-    mark_socket(fd);
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
-    if (bind(fd, (const struct sockaddr *)client, sizeof(*client)) ||
-        connect(fd, (const struct sockaddr *)dest, sizeof(*dest))) {
-        int e = errno;
-        close(fd);
-        errno = e;
-        return -1;
-    }
-    return fd;
+    fcntl(raw_fd, F_SETFD, FD_CLOEXEC);
+    fcntl(raw_fd, F_SETFL, fcntl(raw_fd, F_GETFL) | O_NONBLOCK);
+    setsockopt(raw_fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+    mark_socket(raw_fd);
+    return 0;
 }
 
-/* While a shared socket is connected to dest, it gets what dest sends, and not the
- * program. macOS lets even a closed one do that for up to a second. So before it is
- * closed, connect it to a port that dest never sends from. */
-static void let_go(int fd, const struct sockaddr_in *dest)
+static uint32_t add_words(uint32_t sum, const void *data, size_t len)
 {
-    struct sockaddr_in elsewhere = *dest;
-    elsewhere.sin_port = htons(9);
-    connect(fd, (struct sockaddr *)&elsewhere, sizeof(elsewhere));
+    const unsigned char *p = data;
+    for (; len > 1; p += 2, len -= 2)
+        sum += (uint32_t)p[0] << 8 | p[1];
+    return len ? sum + ((uint32_t)p[0] << 8) : sum;
+}
+
+/* Sends a packet from another program's address and port. This does not touch the
+ * program's port: a second socket there would get answers that belong to the program.
+ * macOS's traceroute sends its packets this way, too. */
+static int send_as(const struct sockaddr_in *from, const struct sockaddr_in *to, const void *data, size_t len, int ttl)
+{
+    struct {
+        struct ip ip;
+        uint16_t udp[4]; /* source port, destination port, length, checksum */
+    } h;
+    if (len > 65535 - sizeof(h)) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    memset(&h, 0, sizeof(h));
+    h.ip.ip_v = 4;
+    h.ip.ip_hl = sizeof(h.ip) / 4;
+    h.ip.ip_len = (uint16_t)(sizeof(h) + len); /* macOS wants host byte order, and Linux does not care */
+    h.ip.ip_ttl = (uint8_t)ttl;
+    h.ip.ip_p = IPPROTO_UDP;
+    h.ip.ip_src = from->sin_addr;
+    h.ip.ip_dst = to->sin_addr;
+    h.udp[0] = from->sin_port;
+    h.udp[1] = to->sin_port;
+    h.udp[2] = htons((uint16_t)(sizeof(h.udp) + len));
+    /* the checksum also covers the protocol, the addresses and, once more, the length */
+    uint32_t sum = add_words(IPPROTO_UDP + ntohs(h.udp[2]), &h.ip.ip_src, sizeof(h.ip.ip_src));
+    sum = add_words(sum, &h.ip.ip_dst, sizeof(h.ip.ip_dst));
+    sum = add_words(add_words(sum, h.udp, sizeof(h.udp)), data, len);
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    h.udp[3] = htons(sum == 0xffff ? 0xffff : (uint16_t)~sum); /* 0 means "no checksum" */
+
+    struct sockaddr_in dest = *to;
+    struct iovec parts[2] = {{&h, sizeof(h)}, {(void *)(uintptr_t)data, len}};
+    struct msghdr msg = {.msg_name = &dest, .msg_namelen = sizeof(dest), .msg_iov = parts, .msg_iovlen = 2};
+    return sendmsg(raw_fd, &msg, 0) < 0 ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -704,11 +733,8 @@ static void close_flow(struct flow *f)
         next = p->next;
         free(p);
     }
-    if (f->fd >= 0) {
-        if (f->shared)
-            let_go(f->fd, &f->dest);
+    if (f->fd >= 0)
         close(f->fd);
-    }
     memset(f, 0, sizeof(*f));
     f->fd = -1;
 }
@@ -726,24 +752,6 @@ static struct flow *free_flow(void)
     }
     close_flow(oldest);
     return oldest;
-}
-
-static int open_up(struct flow *f)
-{
-    f->fd = direct ? open_shared(&f->client, &f->dest) : -1;
-    f->shared = f->fd >= 0;
-    if (direct && !f->shared && opt.verbose)
-        flow_log(f, "cannot share the program's port: %s", strerror(errno));
-    /* Not connected: macOS drops everything a connected UDP socket sends while
-     * the network is congested. */
-    if (!f->shared) {
-        f->fd = new_socket();
-        if (f->fd >= 0)
-            mark_socket(f->fd);
-        else
-            flow_log(f, "cannot open a socket: %s", strerror(errno));
-    }
-    return f->fd < 0 ? -1 : 0;
 }
 
 static uint32_t hash(const void *data, size_t len)
@@ -768,10 +776,10 @@ static int looping(struct flow *f, const void *data, size_t len, uint64_t now)
 static void send_up(struct flow *f, const void *data, size_t len)
 {
     ssize_t r;
-    if (f->shared) {
+    if (direct) {
         f->sent[f->nsent % 8].hash = hash(data, len);
         f->sent[f->nsent++ % 8].at = now_ms();
-        r = send(f->fd, data, len, 0);
+        r = send_as(&f->client, &f->dest, data, len, IPDEFTTL);
     } else {
         r = sendto(f->fd, data, len, 0, (struct sockaddr *)&f->dest, sizeof(f->dest));
     }
@@ -785,7 +793,7 @@ static ssize_t send_down(int listener, const struct sockaddr_in *client, const v
     return sendto(listeners[listener], data, len, 0, (const struct sockaddr *)client, sizeof(*client));
 }
 
-/* Passes on what the server sent us. */
+/* Relay mode: passes on what the server sent us. */
 static void from_server(struct flow *f)
 {
     static unsigned char buf[65536];
@@ -795,7 +803,7 @@ static void from_server(struct flow *f)
         ssize_t len = recvfrom(f->fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
         if (len < 0)
             break;
-        if (!f->shared && !same_addr(&from, &f->dest))
+        if (!same_addr(&from, &f->dest))
             continue;
         f->last = now_ms();
         unanswered = 0;
@@ -807,15 +815,6 @@ static void from_server(struct flow *f)
         f->down++;
         send_down(f->listener, &f->client, buf, (size_t)len);
     }
-}
-
-/* The connection is open, so the program and the server can go on without us. */
-static void hand_over(struct flow *f)
-{
-    let_go(f->fd, &f->dest);
-    from_server(f); /* what came in before that */
-    close(f->fd);
-    f->fd = -1;
 }
 
 static void send_prelude(struct flow *f)
@@ -847,8 +846,16 @@ static struct flow *new_flow(const struct sockaddr_in *client, const struct sock
     f->queue_end = &f->queue;
     f->opened = f->last = now;
     f->voice = first_len == DISCOVERY_PACKET_LEN;
-    if (open_up(f))
-        return NULL;
+    if (!direct) {
+        /* Not connected: macOS drops everything a connected UDP socket sends while
+         * the network is congested. */
+        f->fd = new_socket();
+        if (f->fd < 0) {
+            flow_log(f, "cannot open a socket: %s", strerror(errno));
+            return NULL;
+        }
+        mark_socket(f->fd);
+    }
     f->used = 1;
     if (f->voice) {
         send_prelude(f);
@@ -862,7 +869,7 @@ static struct flow *new_flow(const struct sockaddr_in *client, const struct sock
 
 static void from_program(struct flow *f, const unsigned char *data, size_t len, uint64_t now)
 {
-    if (f->shared && looping(f, data, len, now)) {
+    if (direct && looping(f, data, len, now)) {
         if (f->loops == 1 && opt.verbose)
             flow_log(f, "pf sent us our own packet");
         if (f->loops >= LOOP_MAX) {
@@ -893,11 +900,7 @@ static void from_program(struct flow *f, const unsigned char *data, size_t len, 
         }
         return;
     }
-    if (f->fd < 0 && open_up(f))
-        return;
     send_up(f, data, len);
-    if (f->shared)
-        hand_over(f);
 }
 
 static void end_hold(struct flow *f, uint64_t now)
@@ -914,8 +917,6 @@ static void end_hold(struct flow *f, uint64_t now)
         send_up(f, p->data, p->len);
         free(p);
     }
-    if (f->shared)
-        hand_over(f);
 }
 
 /* Is there a call that works? */
@@ -935,7 +936,7 @@ static void check_answer(struct flow *f, uint64_t now)
     unsigned long long up, down;
     f->answer_by = 0;
     f->watch = 1;
-    if (f->fd < 0) {
+    if (direct) {
         if (now - pf_states_at >= 100) /* new calls come in bursts */
             read_states(now);
         if (pf_counters(&f->client, &f->dest, &up, &down) == 0 && down > 0) {
@@ -974,7 +975,7 @@ static void watch_calls(uint64_t now)
         if (!f->used || !f->watch)
             continue;
         unsigned long long up = f->up, down = f->down;
-        if (f->fd < 0 && pf_counters(&f->client, &f->dest, &up, &down)) {
+        if (direct && pf_counters(&f->client, &f->dest, &up, &down)) {
             up = f->seen_up;
             down = f->seen_down;
         }
@@ -998,7 +999,7 @@ static void watch_calls(uint64_t now)
 
         /* Discord talks but hears next to nothing: maybe direct mode does not work here,
          * whatever the self-test says. */
-        if (f->fd < 0 && !f->judged && now - f->opened >= 8000) {
+        if (direct && !f->judged && now - f->opened >= 8000) {
             f->judged = 1;
             if (down > 2) {
                 silent = 0;
@@ -1113,25 +1114,12 @@ static int answer_arrives(int listener)
 }
 
 /* Opens a connection for the test socket the way we do for a call. */
-static void probe_direct(int listener, uint64_t now)
+static void probe_direct(uint64_t now)
 {
-    int fd = open_shared(&probe.from, &probe.to), one = 1;
-    if (fd >= 0)
-        setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof(one)); /* no farther than the router */
-    if (fd < 0 || send(fd, "", 1, 0) != 1) {
+    if (send_as(&probe.from, &probe.to, "", 1, 1)) { /* no farther than the router */
         char why[128];
-        snprintf(why, sizeof(why), "cannot use the port of another program: %s", strerror(errno));
-        if (fd >= 0)
-            close(fd);
+        snprintf(why, sizeof(why), "cannot send packets for other programs: %s", strerror(errno));
         direct_failed(why, now);
-        return;
-    }
-    let_go(fd, &probe.to);
-    int ok = !reaches || answer_arrives(listener);
-    close(fd);
-    ok = ok && (!reaches || answer_arrives(listener));
-    if (!ok) {
-        direct_failed("programs do not get their answers after the relay used their port", now);
         return;
     }
     /* From now on, pf must not send us its packets any more. */
@@ -1177,7 +1165,7 @@ static void probe_arrived(int listener, const struct sockaddr_in *from, const st
     probe.redirect_ok = 1;
     probe.misses = 0;
     if (direct && !probe.direct_ok)
-        probe_direct(listener, now);
+        probe_direct(now);
     else if (first || probe.repairs)
         ready(now);
     else
@@ -1307,7 +1295,7 @@ static void from_listener(int l)
             }
             f = find_flow(&from, &dest);
         }
-        if (f && f->fd < 0 && len == DISCOVERY_PACKET_LEN) {
+        if (f && direct && !f->hold && len == DISCOVERY_PACKET_LEN) {
             /* pf has forgotten the connection, so the network may have, too. */
             close_flow(f);
             f = NULL;
@@ -1434,6 +1422,10 @@ int main(int argc, char **argv)
         port += 10000;
         if (!opt.use_pf || port > 65536 - want)
             return 1;
+    }
+    if (direct && open_raw()) {
+        rlog("no direct mode, because the relay cannot open a raw socket: %s", strerror(errno));
+        direct = opt.direct = 0;
     }
     rlog("drover-relay %s listening on 127.0.0.1:%d", RELAY_VERSION, opt.port);
 

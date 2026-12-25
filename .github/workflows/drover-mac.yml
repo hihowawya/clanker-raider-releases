@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test the library logic (LD_PRELOAD build)
         run: make -C drover-mac test
+      - name: Test the relay in both modes
+        run: sudo python3 drover-mac/tests/relay_test.py drover-mac/build/drover-relay
 
   macos:
     strategy:
@@ -39,6 +41,8 @@ jobs:
         run: bash drover-mac/tests/mac_load_check.sh
       - name: Test the library with DYLD_INSERT_LIBRARIES
         run: make -C drover-mac test
+      - name: Test the relay in both modes
+        run: sudo "$(command -v python3)" drover-mac/tests/relay_test.py drover-mac/build/drover-relay
       - name: Package
         run: make -C drover-mac package
       - name: Build relay version 0.2.0, to update from
@@ -61,7 +65,7 @@ jobs:
           mkdir -p ~/Desktop
           bash "drover-mac/Drover Diagnostics.command"
       - uses: actions/upload-artifact@v4
-        if: matrix.os == 'macos-26'
+        if: ${{ !cancelled() && matrix.os == 'macos-26' }}
         with:
           name: Drover-macOS
           # The inner zip keeps the installer's executable bit.

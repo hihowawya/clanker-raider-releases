@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for drover-relay without root: --no-pf --fixed-dest sends every flow to
+"""Tests for drover-relay without pf: --no-pf --fixed-dest sends every flow to
 a local UDP server, which records what arrives. The clients send to the relay
 themselves, in place of pf. tests/mac_pf_test.py covers the rest on a real Mac.
 
-    python3 tests/relay_test.py build/drover-relay
+    python3 tests/relay_test.py build/drover-relay         relay mode
+    sudo python3 tests/relay_test.py build/drover-relay    both modes
 """
 import os
 import signal
@@ -26,10 +27,8 @@ def check(name, ok, detail=""):
         failures += 1
 
 
-def udp(addr="127.0.0.1", share=True):
+def udp(addr="127.0.0.1"):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    if share:  # Linux lets the relay share a port only if both sockets ask for it; macOS does not need this
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((addr, 0))
     s.settimeout(2)
     return s
@@ -57,7 +56,7 @@ def drain(sock, timeout=0.4):
 class Relay:
     def __init__(self, mode, server, packet=None):
         tmp = tempfile.mkdtemp()
-        with udp(share=False) as s:
+        with udp() as s:
             self.addr = s.getsockname()
         self.log = os.path.join(tmp, "relay.log")
         args = [RELAY, "--no-pf", "--mode", mode, "--fixed-dest", "127.0.0.1:%d" % server.getsockname()[1],
@@ -143,22 +142,6 @@ def test_other(mode):
             check(f"{mode}: the answer arrives", recv(client)[0] == b"answer")
 
 
-def test_port_in_use():
-    """Direct mode with a program whose port cannot be shared."""
-    with udp() as server, udp(share=False) as client, Relay("direct", server) as relay:
-        client.sendto(DISCOVERY, relay.addr)
-        got = drain(server)
-        check("port not shareable: prelude, then packet", [d for d, _, _ in got] == [b"\0", b"\1", DISCOVERY], got)
-        if got:
-            check("port not shareable: from another port", got[0][1] != client.getsockname(), got)
-            for i in range(3):
-                server.sendto(b"%d" % i, got[0][1])
-            check("port not shareable: answers come through the relay",
-                  [recv(client) for _ in range(3)] == [(b"%d" % i, relay.addr) for i in range(3)])
-            client.sendto(b"more", relay.addr)
-            check("port not shareable: same port as before", recv(server) == (b"more", got[0][1]))
-
-
 def test_silent_server():
     with udp() as server, udp("0.0.0.0") as client, Relay("relay", server) as relay:
         client.sendto(DISCOVERY, relay.addr)
@@ -211,11 +194,13 @@ def test_running_call(new_connections=13):
             check(f"{new_connections} new connections do not interrupt a call ({way}: {gap:.0f} ms at most)", gap < 250)
 
 
-for m in ("relay", "direct"):
+root = os.geteuid() == 0
+for m in ("relay", "direct") if root else ("relay",):
     test_opening(m, None)
     test_opening(m, b"\xde\xad\xbe\xef" * 8)
     test_other(m)
-test_port_in_use()
+if not root:
+    print("SKIP direct mode, which only root can use")
 test_silent_server()
 test_running_call()
 

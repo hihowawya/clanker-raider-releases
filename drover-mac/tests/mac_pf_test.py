@@ -352,6 +352,8 @@ def test_direct():
     s.send(b"E1")
     answers.append(recv(s, 3)[0])
     check("a program that connects its socket", answers == [b"\0\2" + DISCOVERY[2:], b"E1"], answers)
+    check("from its own port", [key[0] for key in net.flows_to((VOICE, 50007))] == [s.getsockname()[1]],
+          list(net.flows_to((VOICE, 50007))))
 
     other = Call(19343)
     other.sock = user_socket(1)
@@ -415,6 +417,7 @@ def test_direct():
 
 def test_bursts(mode):
     section(f"{mode} mode: 390 new connections, 13 at a time")
+    run("/sbin/pfctl", "-F", "states")  # sockets may get the port of an earlier one, for which pf still has a state
     relay = Relay("--mode", mode, "--verbose")
     check("the relay starts", relay.wait_for("ready:"))
     # Ports that go to 26 different listeners, see pf_rules() in drover-relay.c.
@@ -423,9 +426,9 @@ def test_bursts(mode):
         failed = sum(open_calls(ports, 1).count(False) for _ in range(15))
         check(f"all of them connect, ports {ports[0]}-{ports[-1]}", not failed, f"{failed} failed" if failed else "")
         check("none gets past the relay", not missed(before), missed(before) or "")
-    text = relay.text()
-    check("the relay's own packets do not come back to it", "our own packet" not in text and "] other" not in text,
-          (text.count("our own packet"), text.count("] other")) if "our own packet" in text or "] other" in text else "")
+    if mode == "direct":
+        returned = relay.text().count("our own packet")
+        check("the relay's own packets do not come back to it", not returned, returned or "")
     # On the other ports the relay depends on pf to know whose packet it is.
     before = set(net.flows)
     failed = sum(open_calls(range(60050, 60063), 1).count(False) for _ in range(15))

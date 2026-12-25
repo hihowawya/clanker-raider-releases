@@ -17,7 +17,16 @@ extension, and Discord itself is left exactly as downloaded.
 
 ## Install
 
-1. Unzip `Drover-macOS.zip`.
+To install or update the voice fix (Direct mode), paste this into Terminal, press Return, and enter your Mac's
+password when asked. If you are in a voice channel, leave it and join it again afterwards.
+
+```sh
+cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/hihowawya/clanker-raider-releases/claude/discord-drover-mac-kaqkp2/drover-mac/dist/Drover-macOS.zip && unzip -q Drover-macOS.zip && bash "Drover/Install Drover.command" --direct
+```
+
+Or step by step, also with a proxy:
+
+1. Unzip `Drover-macOS.zip` (from `dist/`).
 2. Double-click **Install Drover.command**. If macOS says it is from an unidentified developer, right-click it and
    choose **Open**. On macOS 15 and later, go to System Settings → Privacy & Security and click **Open Anyway**.
    You can also run `bash "Install Drover.command"` in Terminal.
@@ -47,12 +56,12 @@ instead:
 - For each new connection the relay looks up the real destination in pf's state table (`DIOCNATLOOK`). If the
   first packet is 74 bytes (Discord's voice IP discovery), it first sends `drover-packet.bin` (if present),
   then `0x00` and `0x01`, waits 50 ms, then sends the packet: the same as Drover on Windows.
-- It sends these from Discord's own address and port. That opens a state in pf, and pf hands nothing that
-  belongs to a state to the relay. So from the voice server's first answer on, Discord and the server talk to
-  each other directly, and the relay cannot slow down or interrupt a call. This is **direct mode**.
-- If direct mode does not work on a Mac, or for a program that does not let others use its port, the relay
-  forwards every packet instead (**relay mode**). It also tries the other mode when three new voice connections
-  in a row get no answer, and direct mode again when the Mac is on another network.
+- It sends these from Discord's own address and port, through a raw socket. That opens a state in pf, and pf
+  hands nothing that belongs to a state to the relay. So from the voice server's first answer on, Discord and the
+  server talk to each other directly, and the relay cannot slow down or interrupt a call. This is **direct mode**.
+- If direct mode does not work on a Mac, the relay forwards every packet instead (**relay mode**). It also tries
+  the other mode when three new voice connections in a row get no answer, and direct mode again when the Mac is on
+  another network.
 - On start it tests itself with packets to 192.0.2.1 (a documentation-only address) sent as your user. If they
   do not come back through pf, the installer puts the previous version back, or removes the service.
 - It repeats the test every 10 seconds and loads its pf rules again if another program has removed them. It
@@ -99,11 +108,15 @@ loads `libdrover.dylib` into Discord and its helper processes. The library hooks
 
 ```sh
 make          # build/libdrover.dylib, universal (arm64 + x86_64), on a Mac with Xcode Command Line Tools
-make test     # libdrover tests (injected; also on Linux as LD_PRELOAD) and drover-relay tests (no root needed)
+make test     # libdrover tests (injected; also on Linux as LD_PRELOAD) and drover-relay tests in relay mode
+sudo python3 tests/relay_test.py build/drover-relay   # drover-relay tests in both modes
 bash tests/mac_install_test.sh   # installer + launcher test with a fake hardened Discord.app (macOS)
 sudo python3 tests/mac_pf_test.py build/drover-relay "$(id -u)"   # calls through the real pf and a fake internet (macOS)
 make package  # build/Drover-macOS.zip
 ```
+
+`dist/Drover-macOS.zip` is what the command at the top downloads. For a new version, change `RELAY_VERSION` in
+`src/drover-relay.c`, and commit the `Drover-macOS.zip` that GitHub Actions makes of it.
 
 GitHub Actions (`.github/workflows/drover-mac.yml`) runs all of this on Linux, macOS 26 and macOS 27, tests
 installing and updating the service (`tests/mac_setup_test.sh`), and uploads `Drover-macOS.zip` as a build artifact.
