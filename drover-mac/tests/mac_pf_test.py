@@ -8,6 +8,7 @@ first packet is Discord's 74-byte voice request.
 
 UID is an ordinary user, whose sockets stand in for Discord's.
 """
+import atexit
 import os
 import signal
 import socket
@@ -265,6 +266,7 @@ class Relay:
         global relay_log
         self.log = relay_log = os.path.join(tempfile.mkdtemp(), "relay.log")
         self.process = subprocess.Popen([binary or RELAY, "--uid", str(UID), "--log", self.log, *args])
+        atexit.register(self.process.terminate)  # in case this test crashes
 
     def text(self):
         return open(self.log).read() if os.path.exists(self.log) else ""
@@ -352,8 +354,8 @@ def test_direct():
     s.send(b"E1")
     answers.append(recv(s, 3)[0])
     check("a program that connects its socket", answers == [b"\0\2" + DISCOVERY[2:], b"E1"], answers)
-    check("from its own port", [key[0] for key in net.flows_to((VOICE, 50007))] == [s.getsockname()[1]],
-          list(net.flows_to((VOICE, 50007))))
+    ports = list(net.flows_to((VOICE, 50007)))
+    check("from its own port", ports == [s.getsockname()[1]], (s.getsockname()[1], ports))
 
     other = Call(19343)
     other.sock = user_socket(1)
