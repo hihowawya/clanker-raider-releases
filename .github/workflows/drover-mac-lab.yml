@@ -1,0 +1,26 @@
+# Temporary: finds out how pf sees the owner of new sockets.
+name: Drover lab
+
+on:
+  push:
+    paths:
+      - ".github/lab/**"
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers
+          sysctl hw.ncpu net.inet.ip.forwarding
+          clang -O2 -o "$RUNNER_TEMP/pfuser" .github/lab/pfuser.c
+          sudo "$RUNNER_TEMP/pfuser" "$(id -u)"
