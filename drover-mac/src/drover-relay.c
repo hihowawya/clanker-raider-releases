@@ -900,7 +900,7 @@ static void check_answer(struct flow *f, uint64_t now)
     f->answer_by = 0;
     f->watch = 1;
     if (f->fd < 0) {
-        if (now - pf_states_at >= ANSWER_WAIT_MS / 2)
+        if (now - pf_states_at >= 100) /* new calls come in bursts */
             read_states(now);
         if (pf_counters(&f->client, &f->dest, &up, &down) == 0 && down > 0) {
             flow_log(f, "the server answered, the call goes direct");
