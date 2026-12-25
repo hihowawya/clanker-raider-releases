@@ -16,9 +16,9 @@
  *      Drover does on Windows. Other first packets are sent on at once.
  *   3. The relay sends all of that from the program's own address and port. A
  *      second pf rule opens a state for it, and packets that match a state are
- *      not handed to the relay any more. So from the second packet on, Discord
- *      and the voice server talk to each other directly: nothing the relay does
- *      (or fails to do) can delay or interrupt a call.
+ *      not handed to the relay any more. So already the first answer goes to
+ *      Discord itself, and from then on nothing the relay does (or fails to do)
+ *      can delay or interrupt a call.
  *
  * That is direct mode. The relay tests it before using it. If it does not work
  * on this Mac, or for a program whose port cannot be shared, the relay stays in
@@ -66,7 +66,8 @@
 #define FLOW_IDLE_MS 180000
 #define DISCOVERY_PACKET_LEN 74
 #define PRELUDE_WAIT_MS 50
-#define ANSWER_WAIT_MS 3000
+#define ANSWER_WAIT_MS 1000
+#define UNANSWERED_MAX 3
 #define QUEUE_MAX 256
 #define LOOP_MAX 100
 #define PROBE_EVERY_MS 10000
@@ -154,7 +155,7 @@ struct flow {
     /* times in ms, 0 = not set */
     uint64_t opened, last, sent_at;
     uint64_t hold;      /* the prelude is out; keep the program's packets until then */
-    uint64_t answer_by; /* waiting for the voice server's first answer until then */
+    uint64_t answer_by; /* the voice server should have answered by then */
     /* the last packets we sent from a shared port, see looping() */
     struct {
         uint32_t hash;
@@ -171,7 +172,10 @@ static struct flow flows[MAX_FLOWS];
 
 static FILE *log_file;
 static int listeners[LISTENERS], nlisteners;
-static int direct; /* direct mode is on */
+static int direct;     /* direct mode is on */
+static int reaches;    /* programs get what we pass on to them, so relay mode can work */
+static int unanswered; /* new calls in a row that the voice servers did not answer */
+static struct in_addr own_public; /* this Mac's address, if it is a public one */
 static int pf_fd = -1;
 static char pf_token[64];
 static volatile sig_atomic_t stop;
@@ -336,10 +340,13 @@ static int pfctl(const char *input, char *out, size_t outlen, int errors, const 
 static void pf_rules(char *rules, size_t n)
 {
     const char *match = "inet proto udp from any to ! <drover_skip> port";
+    char own[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &own_public, own, sizeof(own));
     int len = snprintf(rules, n,
-                       "table <drover_skip> const { " SKIP_NETS " }\n"
+                       "table <drover_skip> const { " SKIP_NETS "%s%s }\n"
                        "rdr pass on lo0 %s { %s } -> 127.0.0.1 port %d:%d\n",
-                       match, opt.ports, opt.port, opt.port + nlisteners - 1);
+                       own_public.s_addr ? ", " : "", own_public.s_addr ? own : "", match, opt.ports, opt.port,
+                       opt.port + nlisteners - 1);
     if (direct)
         len += snprintf(rules + len, n - (size_t)len, "pass out on ! lo0 %s { %s } user 0 keep state\n", match,
                         opt.ports);
@@ -359,19 +366,26 @@ static void pf_forget(const struct sockaddr_in *client, const struct sockaddr_in
         pfctl(NULL, NULL, 0, 0, "-k", from, "-k", to);
 }
 
+static char pf_states[1 << 21]; /* enough for the 10000 that pf keeps at most */
+static uint64_t pf_states_at;
+
+static void read_states(uint64_t now)
+{
+    pfctl(NULL, pf_states, sizeof(pf_states), 0, "-v", "-s", "state", NULL);
+    pf_states_at = now;
+}
+
 /* How many packets has pf seen from one address to the other, and back?
  *   ALL udp 10.0.0.5:54286 -> 104.29.146.13:19338       MULTIPLE:MULTIPLE
  *      age 00:00:34, expires in 00:00:59, 97:638 pkts, 12345:67890 bytes, rule 1
- * -1 if pf does not know the connection. Reads the states only if `states` is empty. */
-static int pf_counters(char *states, size_t size, const struct sockaddr_in *from, const struct sockaddr_in *to,
-                       unsigned long long *up, unsigned long long *down)
+ * -1 if it did not know the connection at the last read_states(). */
+static int pf_counters(const struct sockaddr_in *from, const struct sockaddr_in *to, unsigned long long *up,
+                       unsigned long long *down)
 {
-    if (!states[0])
-        pfctl(NULL, states, size, 0, "-v", "-s", "state", NULL);
     char want[80], line[256];
     size_t n = strlen(fmt_pair(from, to, want, sizeof(want)));
-    for (const char *s = states; (s = strstr(s, want)); s += n) {
-        if ((s > states && s[-1] != ' ') || (s[n] != ' ' && s[n] != '\n'))
+    for (const char *s = pf_states; (s = strstr(s, want)); s += n) {
+        if ((s > pf_states && s[-1] != ' ') || (s[n] != ' ' && s[n] != '\n'))
             continue;
         const char *next = strchr(s, '\n');
         if (!next)
@@ -447,6 +461,17 @@ static int pf_load(void)
         return -1;
     }
     return 0;
+}
+
+/* What the relay passes on to a program goes through lo0, too. The rdr rule must not
+ * catch that, so if this Mac has a public address, it belongs in <drover_skip>. */
+static void learn_address(struct in_addr a)
+{
+    if (in_skip_nets(a) || a.s_addr == own_public.s_addr)
+        return;
+    own_public = a;
+    rlog("this Mac has a public address");
+    pf_load();
 }
 
 /* How we learn a packet's original destination. NL_UNKNOWN until it works once. */
@@ -732,9 +757,7 @@ static ssize_t send_down(int listener, const struct sockaddr_in *client, const v
     return sendto(listeners[listener], data, len, 0, (const struct sockaddr *)client, sizeof(*client));
 }
 
-/* Passes on what the server sent us. From its first answer on, the program gets the
- * rest directly. A shared socket has to let go before we pass anything on: it would
- * get that itself. */
+/* Passes on what the server sent us. */
 static void from_server(struct flow *f)
 {
     static unsigned char buf[65536];
@@ -747,30 +770,24 @@ static void from_server(struct flow *f)
         if (!f->shared && !same_addr(&from, &f->dest))
             continue;
         f->last = now_ms();
+        unanswered = 0;
         if (f->answer_by) {
             f->answer_by = 0;
-            if (f->shared)
-                let_go(f->fd, &f->dest);
-            flow_log(f, "the server answered in %llu ms%s", (unsigned long long)(f->last - f->sent_at),
-                     f->shared ? ", the call goes direct" : "");
             f->watch = 1;
-            f->up_at = f->down_at = f->last;
+            flow_log(f, "the server answered in %llu ms", (unsigned long long)(f->last - f->sent_at));
         }
         f->down++;
         send_down(f->listener, &f->client, buf, (size_t)len);
-    }
-    if (f->shared && !f->answer_by) {
-        close(f->fd);
-        f->fd = -1;
     }
 }
 
 /* The connection is open, so the program and the server can go on without us. */
 static void hand_over(struct flow *f)
 {
-    f->answer_by = 0;
     let_go(f->fd, &f->dest);
     from_server(f); /* what came in before that */
+    close(f->fd);
+    f->fd = -1;
 }
 
 static void send_prelude(struct flow *f)
@@ -843,7 +860,7 @@ static void from_program(struct flow *f, const unsigned char *data, size_t len, 
     if (f->fd < 0 && open_up(f))
         return;
     send_up(f, data, len);
-    if (f->shared && !f->answer_by)
+    if (f->shared)
         hand_over(f);
 }
 
@@ -854,13 +871,47 @@ static void end_hold(struct flow *f, uint64_t now)
     f->queue = NULL;
     f->queue_end = &f->queue;
     f->queued = 0;
-    f->sent_at = now;
+    f->sent_at = f->up_at = f->down_at = now;
     f->answer_by = now + ANSWER_WAIT_MS;
     for (; p; p = next) {
         next = p->next;
         send_up(f, p->data, p->len);
         free(p);
     }
+    if (f->shared)
+        hand_over(f);
+}
+
+/* Is there a call that works? */
+static int hearing(uint64_t now)
+{
+    for (int i = 0; i < MAX_FLOWS; i++) {
+        struct flow *f = &flows[i];
+        if (f->used && f->watch && f->base_down + f->seen_down > 10 && now - f->down_at < 2 * WATCH_EVERY_MS)
+            return 1;
+    }
+    return 0;
+}
+
+/* Did the server answer? Only pf knows about calls that go direct. */
+static void check_answer(struct flow *f, uint64_t now)
+{
+    unsigned long long up, down;
+    f->answer_by = 0;
+    f->watch = 1;
+    if (f->fd < 0) {
+        if (now - pf_states_at >= ANSWER_WAIT_MS / 2)
+            read_states(now);
+        if (pf_counters(&f->client, &f->dest, &up, &down) == 0 && down > 0) {
+            flow_log(f, "the server answered, the call goes direct");
+            unanswered = 0;
+            return;
+        }
+    }
+    flow_log(f, "no answer from the server in %d ms", ANSWER_WAIT_MS);
+    /* Discord's servers always answer. Maybe this network prefers the other mode. */
+    if (++unanswered >= UNANSWERED_MAX && opt.use_pf && opt.direct < 0 && (!direct || reaches) && !hearing(now))
+        use_mode(!direct, "the voice servers do not answer");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -879,15 +930,15 @@ static int watching(void)
  * counts its packets. */
 static void watch_calls(uint64_t now)
 {
-    static char states[1 << 18];
     static int silent;
-    states[0] = 0;
+    if (direct)
+        read_states(now);
     for (int i = 0; i < MAX_FLOWS; i++) {
         struct flow *f = &flows[i];
         if (!f->used || !f->watch)
             continue;
         unsigned long long up = f->up, down = f->down;
-        if (f->fd < 0 && pf_counters(states, sizeof(states), &f->client, &f->dest, &up, &down)) {
+        if (f->fd < 0 && pf_counters(&f->client, &f->dest, &up, &down)) {
             up = f->seen_up;
             down = f->seen_down;
         }
@@ -909,15 +960,15 @@ static void watch_calls(uint64_t now)
         up += f->base_up;
         down += f->base_down;
 
-        /* Discord talks and hears nothing but the first answer: maybe direct mode does
-         * not work here, whatever the self-test says. */
+        /* Discord talks but hears next to nothing: maybe direct mode does not work here,
+         * whatever the self-test says. */
         if (f->fd < 0 && !f->judged && now - f->opened >= 8000) {
             f->judged = 1;
-            if (down > 4) {
+            if (down > 2) {
                 silent = 0;
             } else if (up >= 100) {
-                flow_log(f, "%llu packets sent, but the server never sent any after its first answer", up);
-                if (++silent == 2) {
+                flow_log(f, "%llu packets sent, but only %llu came back", up, down);
+                if (++silent >= 2 && reaches) {
                     use_mode(0, "calls that go direct stay silent");
                     return;
                 }
@@ -953,7 +1004,6 @@ static struct {
     unsigned count;
     int misses, repairs, failures;
     int redirect_ok, direct_ok;
-    int public_address; /* the reason for relay mode */
     int offline;
 } probe = {.fd = -1};
 
@@ -1020,7 +1070,7 @@ static int answer_arrives(int listener)
     }
     send_down(listener, &probe.from, "", 1);
     struct pollfd p = {.fd = probe.fd, .events = POLLIN};
-    return poll(&p, 1, 1000) == 1 && recvfrom(probe.fd, &c, 1, 0, (struct sockaddr *)&from, &fl) >= 0 &&
+    return poll(&p, 1, 500) == 1 && recvfrom(probe.fd, &c, 1, 0, (struct sockaddr *)&from, &fl) >= 0 &&
            same_addr(&from, &probe.to);
 }
 
@@ -1039,9 +1089,9 @@ static void probe_direct(int listener, uint64_t now)
         return;
     }
     let_go(fd, &probe.to);
-    int ok = answer_arrives(listener);
+    int ok = !reaches || answer_arrives(listener);
     close(fd);
-    ok = ok && answer_arrives(listener);
+    ok = ok && (!reaches || answer_arrives(listener));
     if (!ok) {
         direct_failed("programs do not get their answers after the relay used their port", now);
         return;
@@ -1064,22 +1114,28 @@ static void probe_arrived(int listener, const struct sockaddr_in *from, const st
         direct_failed("pf keeps sending connections to the relay", now);
         return;
     }
+    int first = !probe.redirect_ok, moved = !first && probe.from.sin_addr.s_addr != from->sin_addr.s_addr;
     probe.from = *from;
-    if (!probe.redirect_ok) {
+    if (first) {
         char pair[80];
         rlog("self-test ok: pf redirects uid %d's UDP to the relay (%s)", opt.uid,
              fmt_pair(from, to, pair, sizeof(pair)));
     }
-    int private = in_skip_nets(from->sin_addr);
-    if ((direct && !private) || (probe.public_address && private)) {
-        /* What the relay passes on to a program goes through lo0 to this address.
-         * Only the state that relay mode's rule keeps stops the rdr rule from
-         * catching that when the address is not in <drover_skip>. */
-        probe.public_address = !private;
-        use_mode(private, private ? "this Mac has a private address again" : "this Mac has a public address");
+    if (moved)
+        rlog("this Mac has another address now: %s", inet_ntoa(from->sin_addr));
+    learn_address(from->sin_addr);
+    if (first || moved) {
+        /* That goes through lo0. With a VPN, the Mac's own address may not lead there.
+         * Direct mode works all the same. */
+        reaches = answer_arrives(listener);
+        if (!reaches)
+            rlog("programs do not get what the relay passes on to them (is a VPN on?)%s",
+                 direct ? "; direct mode does not need that" : "");
+    }
+    if (moved && !direct && opt.direct < 0) {
+        use_mode(1, "it may work on this network");
         return;
     }
-    int first = !probe.redirect_ok;
     probe.redirect_ok = 1;
     probe.misses = 0;
     if (direct && !probe.direct_ok)
@@ -1096,10 +1152,9 @@ static void probe_timer(uint64_t now)
         probe_send(now);
     } else if (probe.step == P_DIRECT) {
         /* It did not come here. pf should have let both packets out. */
-        static char states[1 << 18];
         unsigned long long up, down;
-        states[0] = 0;
-        if (pf_counters(states, sizeof(states), &probe.from, &probe.to, &up, &down) == 0 && up < 2) {
+        read_states(now);
+        if (pf_counters(&probe.from, &probe.to, &up, &down) == 0 && up < 2) {
             direct_failed("pf does not let connections continue without the relay", now);
             return;
         }
@@ -1131,6 +1186,7 @@ static void use_mode(int want_direct, const char *why)
             close_flow(&flows[i]);
     pf_load();
     probe.redirect_ok = probe.direct_ok = probe.misses = probe.repairs = probe.failures = 0;
+    unanswered = 0;
     probe_wait(now_ms());
 }
 
@@ -1207,6 +1263,10 @@ static void from_listener(int l)
                 probe_arrived(l, &from, &dest, now);
                 continue;
             }
+            if (find_flow(&dest, &from)) { /* our own answer to a program came back */
+                learn_address(dest.sin_addr);
+                continue;
+            }
             f = find_flow(&from, &dest);
         }
         if (f && f->fd < 0 && len == DISCOVERY_PACKET_LEN) {
@@ -1239,12 +1299,10 @@ static uint64_t timers(uint64_t now)
             continue;
         if (f->hold && now >= f->hold)
             end_hold(f, now);
-        if (f->answer_by && now >= f->answer_by) {
-            flow_log(f, "no answer from the server in %d s", ANSWER_WAIT_MS / 1000);
-            f->answer_by = 0;
-            if (f->shared)
-                hand_over(f);
-        }
+        if (f->answer_by && now >= f->answer_by)
+            check_answer(f, now);
+        if (!f->used)
+            continue;
         if (!f->watch && now - f->last >= FLOW_IDLE_MS) {
             close_flow(f);
             continue;

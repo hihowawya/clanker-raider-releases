@@ -19,7 +19,7 @@ import threading
 import time
 
 DISCOVERY = bytes([0, 1, 0, 70]) + bytes(70)
-MAC, PEER, NET = "10.77.0.1", "10.77.0.2", "203.0.113.0/24"
+MAC, PEER, NET, SELFTEST_NET = "10.77.0.1", "10.77.0.2", "203.0.113.0/24", "192.0.2.0/24"
 VOICE, VOICE2, SILENT = "203.0.113.5", "203.0.113.6", "203.0.113.66"
 RELAY, UID, OLD_RELAY = None, None, None
 relay_log = None
@@ -85,6 +85,8 @@ class Internet(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.flows = {}  # (the Mac's port, server, server's port): Flow
+        self.down = False
+        self.shut = set()  # the Mac's ports that get no answer
         self.bad_checksums = 0
         self.open_tunnel()
         self.start()
@@ -96,6 +98,16 @@ class Internet(threading.Thread):
         name = self.tunnel.getsockopt(socket.SYSPROTO_CONTROL, 2, 32).split(b"\0")[0].decode()  # UTUN_OPT_IFNAME
         run("/sbin/ifconfig", name, "inet", MAC, PEER, "mtu", "1400", "up")
         run("/sbin/route", "-n", "add", "-net", NET, "-interface", name)
+        self.name = name
+
+    def like_vpn(self):
+        """What a tunnel is like. The relay's self-test uses it, too."""
+        run("/sbin/route", "-n", "add", "-net", SELFTEST_NET, "-interface", self.name)
+
+    def like_wifi(self):
+        """On Wi-Fi and Ethernet, macOS sends what is for the Mac's own address to lo0."""
+        run("/sbin/route", "-n", "delete", "-net", SELFTEST_NET, ok=False)
+        run("/sbin/route", "-n", "add", "-host", MAC, "127.0.0.1")
 
     def read_tunnel(self):
         return self.tunnel.recv(65536)[4:]
@@ -116,6 +128,8 @@ class Internet(threading.Thread):
             self.received((port, socket.inet_ntoa(packet[16:20]), server_port), udp[8:length])
 
     def received(self, key, data):
+        if self.down or key[0] in self.shut:
+            return
         flow = self.flows.setdefault(key, Flow(data))
         if flow.blocked:
             return
@@ -253,6 +267,23 @@ class Relay:
         return code
 
 
+def test_vpn():
+    section("direct mode with a VPN")
+    net.like_vpn()
+    relay = Relay()
+    check("the relay picks direct mode", relay.wait_for("ready: calls go directly"))
+    check("and sees that relay mode cannot work", "is a VPN on?" in relay.text())
+    call = Call(19305)
+    check("a call connects", call.open())
+    check("from Discord's own port", call.flow() is not None)
+    opened = open_calls(range(19310, 19323))
+    check("13 connections at once", all(opened), opened if not all(opened) else "")
+    net.like_wifi()
+    check("the relay notices the new network", relay.wait_for("another address now", 15))
+    check("and stays in direct mode", Call(19306).open() and "switching" not in relay.text())
+    relay.stop()
+
+
 def test_direct():
     section("direct mode")
     relay = Relay()
@@ -352,6 +383,42 @@ def test_direct():
     relay.stop()
 
 
+def unanswered(ports):
+    """New calls. If the relay sends from their own ports, they get no answer."""
+    for call in [Call(p) for p in ports]:
+        call.sock.bind(("", 0))
+        net.shut.add(call.port())
+        call.sock.sendto(DISCOVERY, call.server)
+
+
+def test_unanswered():
+    section("the voice servers do not answer")
+    relay = Relay()
+    relay.wait_for("ready: calls go directly")
+    call = Call(19332)
+    check("a call connects", call.open())
+    call.talk()
+    time.sleep(6)
+    start = time.monotonic()
+    unanswered((19301, 19302, 19303))
+    time.sleep(2)
+    check("the relay leaves a running call alone", "switching" not in relay.text())
+    call.check_gaps("which goes on", start)
+    call.talking = False
+    time.sleep(16)
+    unanswered((19333, 19334, 19335))
+    check("the relay tries relay mode", relay.wait_for("ready: calls pass through the relay", 10))
+    call = Call(19336)
+    check("calls connect", call.open())
+    check("through the relay", net.flows_to(call.server) and not call.flow())
+    net.down = True
+    unanswered((19337, 19338, 19339))
+    check("if that does not help, back to direct mode", relay.wait_for("ready: calls go directly", 10, 2))
+    net.down = False
+    check("calls connect again", Call(19340).open())
+    relay.stop()
+
+
 def test_relay():
     section("relay mode")
     relay = Relay("--mode", "relay")
@@ -407,7 +474,7 @@ def test_installed():
     global relay_log
     relay_log = "/Library/Logs/Drover/drover-relay.log"
     section("the installed service")
-    call = Call(19350)
+    call = Call(19344)
     check("a call connects", call.open())
     check("and goes direct", call.flow() is not None)
     call.talk()
@@ -425,11 +492,14 @@ def main():
     OLD_RELAY = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else None
     net = Internet()
     if sys.argv[1] == "installed":
+        net.like_wifi()
         test_installed()
     else:
         section("without Drover")
         check("the ISP blocks calls", not Call(19300).open(1))
+        test_vpn()
         test_direct()
+        test_unanswered()
         test_relay()
         if OLD_RELAY:
             test_update()

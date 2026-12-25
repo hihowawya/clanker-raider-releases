@@ -104,18 +104,19 @@ def test_opening(mode, packet):
         check(f"{name}: everything from one port", len(senders) == 1, senders)
         check(f"{name}: {'its own' if mode == 'direct' else 'another'} port", (senders == {own}) == (mode == "direct"),
               (senders, own))
-        server.sendto(b"answer", got[-1][1])
-        check(f"{name}: the first answer comes through the relay", recv(client) == (b"answer", relay.addr))
-        time.sleep(0.1)
         if mode == "direct":
             os.kill(relay.process.pid, signal.SIGSTOP)
             for i in range(20):  # the call goes on without the relay
                 server.sendto(b"%d" % i, own)
-            check(f"{name}: the rest comes from the server itself",
+            check(f"{name}: all answers come from the server itself",
                   [recv(client) for _ in range(20)] == [(b"%d" % i, server.getsockname()) for i in range(20)])
             client.sendto(b"direct", server.getsockname())
             check(f"{name}: and the server hears the program", recv(server) == (b"direct", own))
             os.kill(relay.process.pid, signal.SIGCONT)
+        else:
+            server.sendto(b"answer", got[-1][1])
+            check(f"{name}: the answer comes through the relay", recv(client) == (b"answer", relay.addr))
+            check(f"{name}: and into the log", "the server answered in" in relay.text())
         client.sendto(b"again", relay.addr)  # e.g. pf forgot the connection
         check(f"{name}: a later packet arrives, too", recv(server) == (b"again", got[-1][1]))
         server.sendto(b"later", got[-1][1])
@@ -127,7 +128,6 @@ def test_opening(mode, packet):
             more = drain(server)
             check(f"{name}: a new connection gets its own prelude", [d for d, _, _ in more] == want[:-1], more)
             check(f"{name}: and its own port", {a for _, a, _ in more}.isdisjoint(senders), more)
-    check(f"{name}: logged", "opening, sent prelude" in relay.text() and "the server answered in" in relay.text())
 
 
 def test_other(mode):
@@ -160,14 +160,12 @@ def test_port_in_use():
 
 
 def test_silent_server():
-    """No answer: the relay lets go of the port after 3 s, and a late answer still arrives."""
-    with udp() as server, udp("0.0.0.0") as client, Relay("direct", server) as relay:
+    with udp() as server, udp("0.0.0.0") as client, Relay("relay", server) as relay:
         client.sendto(DISCOVERY, relay.addr)
-        sender = drain(server)[-1][1]
-        time.sleep(3.2)
-        check("silent server: logged", "no answer from the server in 3 s" in relay.text())
+        sender = drain(server, 1.2)[-1][1]
+        check("silent server: logged", "no answer from the server" in relay.text())
         server.sendto(b"late", sender)
-        check("silent server: a late answer goes to the program", recv(client) == (b"late", server.getsockname()))
+        check("silent server: a late answer still arrives", recv(client) == (b"late", relay.addr))
 
 
 def test_running_call(new_connections=13):
