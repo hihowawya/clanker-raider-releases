@@ -238,9 +238,21 @@ class Call:
 def open_calls(ports, timeout=3):
     """Discord opens many voice connections at once. True for each one that works."""
     calls = [Call(p) for p in ports]
+    start = time.monotonic()
     for c in calls:
         c.sock.sendto(DISCOVERY, c.server)
-    return [recv(c.sock, timeout) == (b"\0\2" + DISCOVERY[2:], c.server) for c in calls]
+    results = []
+    for c in calls:
+        answer = recv(c.sock, timeout)
+        results.append(answer == (b"\0\2" + DISCOVERY[2:], c.server))
+        if not results[-1]:
+            seen = {key[0]: [f"{len(d)} bytes after {(t - start) * 1000:.0f} ms" for t, d in f.packets if t >= start]
+                    for key, f in list(net.flows.items()) if key[1:] == c.server}
+            print(f"     {c.port()} -> {c.server[1]} failed: got {answer}, a second later {recv(c.sock, 1)}; the server got "
+                  f"{ {port: packets for port, packets in seen.items() if packets or port == c.port()} }")
+            if relay_log:
+                print("".join("     | " + x for x in open(relay_log) if f":{c.port()} " in x), end="")
+    return results
 
 
 def missed(before):
@@ -405,17 +417,19 @@ def test_bursts(mode):
     section(f"{mode} mode: 390 new connections, 13 at a time")
     relay = Relay("--mode", mode, "--verbose")
     check("the relay starts", relay.wait_for("ready:"))
-    before = set(net.flows)
-    failed = sum(open_calls(range(19310, 19323), 1).count(False) for _ in range(30))
-    check("all of them connect", not failed, f"{failed} failed" if failed else "")
-    check("none gets past the relay", not missed(before), missed(before) or "")
+    # Ports that go to 26 different listeners, see pf_rules() in drover-relay.c.
+    for ports in range(19310, 19323), range(50040, 50053):
+        before = set(net.flows)
+        failed = sum(open_calls(ports, 1).count(False) for _ in range(15))
+        check(f"all of them connect, ports {ports[0]}-{ports[-1]}", not failed, f"{failed} failed" if failed else "")
+        check("none gets past the relay", not missed(before), missed(before) or "")
+    text = relay.text()
+    check("the relay's own packets do not come back to it", "our own packet" not in text and "] other" not in text,
+          (text.count("our own packet"), text.count("] other")) if "our own packet" in text or "] other" in text else "")
     # On the other ports the relay depends on pf to know whose packet it is.
     before = set(net.flows)
-    failed = sum(open_calls(range(50010, 50023), 1).count(False) for _ in range(30))
-    print(f"     on ports from 50000, {failed} of 390 failed, and {len(missed(before))} got past the relay")
-    text = relay.text()
-    print(f"     the relay opened {text.count('sent prelude')} calls and {text.count('] other')} other connections; "
-          f"its own packets came back to it {text.count('our own packet')} times")
+    failed = sum(open_calls(range(60050, 60063), 1).count(False) for _ in range(15))
+    print(f"     on other ports, {failed} of 195 failed, and {len(missed(before))} got past the relay")
     relay.stop()
 
 
@@ -486,10 +500,11 @@ def test_update():
     check("a call connects", call.open())
     call.talk()
     now = time.monotonic()
+    before = set(net.flows)
     open_calls(range(19310, 19323))
     time.sleep(0.5)
-    print("     13 new connections interrupted the call for %.0f ms up, %.0f ms down in the older version" %
-          call.gaps(now))
+    print("     13 new connections interrupted the call for %.0f ms up, %.0f ms down in the older version, and %d of "
+          "them got past it" % (*call.gaps(now), len(missed(before))))
     check("through the relay", not call.flow())
     old.stop()
     relay = Relay()

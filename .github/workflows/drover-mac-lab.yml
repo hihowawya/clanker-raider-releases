@@ -1,4 +1,4 @@
-# Temporary: finds out how pf sees the owner of new sockets, and what else rules can match.
+# Only runs when .github/lab changes. Opens thousands of voice connections, to find rare failures of drover-relay.
 name: Drover lab
 
 on:
@@ -19,13 +19,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: What rules can match
-        run: |
+      - run: |
           sw_vers
-          sysctl hw.ncpu net.inet.ip.forwarding
-          man pf.conf | col -b | grep -n -i -B1 -A4 "service class\|dscp \| sc \|unknown" | head -80 || true
-          sudo python3 .github/lab/marks.py "$(id -u)"
-      - name: Whose packet is it?
-        run: |
-          clang -O2 -o "$RUNNER_TEMP/pfuser" .github/lab/pfuser.c
-          sudo "$RUNNER_TEMP/pfuser" "$(id -u)"
+          mkdir -p drover-mac/build
+          clang -O2 -Wall -Wextra -Werror -o drover-mac/build/drover-relay drover-mac/src/drover-relay.c
+          sudo "$(command -v python3)" .github/lab/bursts.py "$(id -u)" 5

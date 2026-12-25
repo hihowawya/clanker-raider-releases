@@ -8,8 +8,9 @@
  *
  *   1. pf rules (in the anchor "com.apple/drover") hand the first packet of
  *      each UDP connection to a public address on Discord's voice ports
- *      (19294-19344 and, for the user's programs, 50000-65535; Discord documents
- *      both) to this relay, which asks pf (DIOCNATLOOK) where it was going.
+ *      (19294-19344 and 50000-50100; for the user's programs up to 65535, as
+ *      Discord documents) to this relay, which asks pf (DIOCNATLOOK) where it was
+ *      going.
  *   2. When that packet is 74 bytes (Discord's voice "IP discovery" request),
  *      the relay first sends drover-packet.bin if present, then the bytes 0x00
  *      and 0x01, waits 50 ms, and only then sends the packet. This is what
@@ -32,7 +33,7 @@
  *                [--packet FILE] [--log FILE] [--verbose]
  *   drover-relay --no-pf --fixed-dest HOST:PORT ...    (tests: no pf, fixed target)
  *
- * --ports replaces 50000-65535. It has to include 50000-65000, where test packets go.
+ * --ports replaces 50000-65535. It has to include 56400-56450, where test packets go.
  */
 
 #include <arpa/inet.h>
@@ -76,19 +77,22 @@
 #define MAX_FILES 1024 /* launchd allows 256 unless asked */
 #define MAX_PACKET_FILE 65507
 #define MAX_LOG (2 << 20)
-/* Discord's voice UDP ports. Hardly anything else sends to the first range, so the rules
- * for it cover every program. --ports "1:52, 54:65535" widens the second if needed. */
-#define VOICE_PORTS "19294:19344"
-#define VOICE_FIRST_PORT 19294
-#define VOICE_PORT_COUNT 51
+/* The UDP ports of Discord's voice servers. Hardly anything else sends there, so the rules
+ * for them cover every program. Discord may use DEFAULT_PORTS, too, but so may anyone: there
+ * the rules only cover the user's programs. --ports "1:52, 54:65535" widens that if needed. */
+#define VOICE_PORTS "19294:19344, 50000:50100"
 #define DEFAULT_PORTS "50000:65535"
 /* Destinations that are never a voice server: private, loopback, link-local, multicast... */
 #define SKIP_NETS                                                                                                  \
     "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, "             \
     "192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3"
 #define SELFTEST_ADDR 0xC0000201u /* 192.0.2.1, TEST-NET-1: never routed anywhere */
-#define SELFTEST_FIRST_PORT 50000
-#define SELFTEST_PORTS 15000
+#define SELFTEST_VOICE_PORT 19294
+#define SELFTEST_OTHER_PORT 56400 /* 50000 + 100 * LISTENERS: n ports higher is listener n */
+#define SELFTEST_PORTS 51
+/* A traffic class, "responsive data", from xnu bsd/sys/socket.h. Not in the public SDK. */
+#define SO_TRAFFIC_CLASS 0x1086
+#define SO_TC_RD 300
 
 #if defined(__APPLE__)
 /* From xnu bsd/net/pfvar.h, which is not in the public SDK. */
@@ -328,19 +332,20 @@ static int pfctl(const char *input, char *out, size_t outlen, int errors, const 
 }
 
 /*
- * The rules. The last two send programs' packets to lo0, and there the rdr rule turns
- * them over to the relay.
- *
- * pf cannot always tell whose packet it is: macOS 27 misses some sockets that are new
- * while others are being connected, and then no "user = UID" matches. So on Discord's
- * own ports the rule takes everything that is not known to be the relay's.
+ * The rules. The "route-to" ones send programs' packets to lo0, and there the rdr rule
+ * turns them over to the relay.
  *
  * In relay mode that goes for every packet: "keep state" repeats the rule for the
  * whole connection.
  *
- * In direct mode it keeps no state, so it only applies while pf has none for the
- * connection. The relay's packets (it runs as root) open one, and since they come
- * from the program's own address and port, it covers the program's packets too.
+ * In direct mode they keep no state, so they only apply while pf has none for the
+ * connection. The relay's packets open one, and since they come from the program's own
+ * address and port, it covers the program's packets too.
+ *
+ * pf cannot always tell whose packet it is. On macOS 27 it often fails to while any
+ * program opens or closes a UDP socket, and then "user = 501" does not match. So on
+ * Discord's own ports the rule takes everything that is not known to be root's, and the
+ * relay's packets have a mark (see mark_socket) that the last rule goes by.
  *
  * pf cannot redirect two connections of one socket to the same listener at the same
  * time (their states would look alike), so it spreads them over many.
@@ -355,13 +360,11 @@ static void pf_rules(char *rules, size_t n)
                        "rdr pass on lo0 %s { " VOICE_PORTS ", %s } -> 127.0.0.1 port %d:%d\n",
                        own_public.s_addr ? ", " : "", own_public.s_addr ? own : "", match, opt.ports, opt.port,
                        opt.port + nlisteners - 1);
-    if (direct)
-        len += snprintf(rules + len, n - (size_t)len,
-                        "pass out on ! lo0 %s { " VOICE_PORTS ", %s } user 0 keep state\n", match, opt.ports);
     snprintf(rules + len, n - (size_t)len,
-             "pass out on ! lo0 route-to (lo0 127.0.0.1) %s " VOICE_PORTS " user != 0 %s state\n"
-             "pass out on ! lo0 route-to (lo0 127.0.0.1) %s { %s } user %d %s state\n",
-             match, state, match, opt.ports, opt.uid, state);
+             "pass out on ! lo0 route-to (lo0 127.0.0.1) %s { %s } user %d %s state\n"
+             "pass out on ! lo0 route-to (lo0 127.0.0.1) %s { " VOICE_PORTS " } user != 0 %s state\n"
+             "pass out on ! lo0 %s { " VOICE_PORTS ", %s } sc rd %s state\n",
+             match, opt.ports, opt.uid, state, match, state, match, opt.ports, direct ? "keep" : "no");
 }
 
 /* Makes pf forget what it does with packets from this Mac to dest. States outlive
@@ -458,7 +461,8 @@ static int pf_load(void)
     if (t) {
         snprintf(pf_token, sizeof(pf_token), "%s", t + 8);
         pf_token[strcspn(pf_token, " \r\n")] = 0;
-        if (old[0])
+        /* Switching pf off voids all references, and then a new one can be the same again. */
+        if (old[0] && strcmp(old, pf_token))
             pfctl(NULL, NULL, 0, 0, "-X", old, NULL, NULL);
     }
     rlog("pf rules loaded in anchor %s for uid %d (%s mode)", ANCHOR, opt.uid, direct ? "direct" : "relay");
@@ -630,6 +634,17 @@ static int new_socket(void)
     return fd;
 }
 
+/* Marks what the socket sends for the rules, see pf_rules(). The mark stays on this Mac. */
+static void mark_socket(int fd)
+{
+#if defined(__APPLE__)
+    int class = SO_TC_RD;
+    setsockopt(fd, SOL_SOCKET, SO_TRAFFIC_CLASS, &class, sizeof(class));
+#else
+    (void)fd;
+#endif
+}
+
 /* A socket with the program's own address and port, connected to dest. This works
  * next to a socket that is bound to the port alone, which is how Discord's are. If
  * the program connected its own socket to dest, macOS answers EADDRINUSE. */
@@ -638,6 +653,7 @@ static int open_shared(const struct sockaddr_in *client, const struct sockaddr_i
     int fd = new_socket(), on = 1;
     if (fd < 0)
         return -1;
+    mark_socket(fd);
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
     if (bind(fd, (const struct sockaddr *)client, sizeof(*client)) ||
@@ -720,10 +736,13 @@ static int open_up(struct flow *f)
         flow_log(f, "cannot share the program's port: %s", strerror(errno));
     /* Not connected: macOS drops everything a connected UDP socket sends while
      * the network is congested. */
-    if (!f->shared)
+    if (!f->shared) {
         f->fd = new_socket();
-    if (f->fd < 0)
-        flow_log(f, "cannot open a socket: %s", strerror(errno));
+        if (f->fd >= 0)
+            mark_socket(f->fd);
+        else
+            flow_log(f, "cannot open a socket: %s", strerror(errno));
+    }
     return f->fd < 0 ? -1 : 0;
 }
 
@@ -846,17 +865,19 @@ static void from_program(struct flow *f, const unsigned char *data, size_t len, 
     if (f->shared && looping(f, data, len, now)) {
         if (f->loops == 1 && opt.verbose)
             flow_log(f, "pf sent us our own packet");
-        if (f->loops < LOOP_MAX) { /* it did not know whose it was; that happens */
+        if (f->loops >= LOOP_MAX) {
+            /* pf still has a state for this connection from relay mode, or from an older
+             * version, that sends everything here. If it is not that, give up. */
+            pf_forget(&f->client, &f->dest);
+            f->loops = 0;
+            if (++f->resets == 3)
+                use_mode(0, "pf sends the relay's own packets back to it");
+            return;
+        }
+        if (f->hold) { /* pf did not recognize it, see pf_rules(). Try again. */
             send_up(f, data, len);
             return;
         }
-        /* pf still has a state for this connection from relay mode, or from an older
-         * version, that sends everything here. If it is not that, give up. */
-        pf_forget(&f->client, &f->dest);
-        f->loops = 0;
-        if (++f->resets == 3)
-            use_mode(0, "pf sends the relay's own packets back to it");
-        return;
     }
     f->up++;
     f->last = now;
@@ -1043,14 +1064,13 @@ static void probe_wait(uint64_t until)
 
 static void probe_send(uint64_t now)
 {
-    /* Another port each time: a state from last time must not stand in for the rules.
-     * The two ranges take turns. */
+    /* The two rules take turns. Another port each time: a state from last time must not
+     * stand in for them. And another listener, see pf_rules(). */
     unsigned n = probe.count++;
     memset(&probe.to, 0, sizeof(probe.to));
     probe.to.sin_family = AF_INET;
     probe.to.sin_addr.s_addr = htonl(SELFTEST_ADDR);
-    probe.to.sin_port = htons((uint16_t)(n % 2 ? SELFTEST_FIRST_PORT + n / 2 % SELFTEST_PORTS
-                                               : VOICE_FIRST_PORT + n / 2 % VOICE_PORT_COUNT));
+    probe.to.sin_port = htons((uint16_t)((n % 2 ? SELFTEST_OTHER_PORT : SELFTEST_VOICE_PORT) + n % SELFTEST_PORTS));
     if (sendto(probe.fd, "", 1, 0, (struct sockaddr *)&probe.to, sizeof(probe.to)) < 0) {
         if (!probe.offline++)
             rlog("no network connection (%s); the self-test waits for one", strerror(errno));

@@ -41,8 +41,9 @@ breaks when re-signed: `/Applications/Discord.app` turns into a small updater st
 run, and a re-signed stub fails with "Installation paused". So the voice fix works at the network level
 instead:
 
-- `pf` rules (anchor `com.apple/drover`) hand your user's outgoing UDP to public addresses on Discord's
-  voice ports (19294-19344 and 50000-65535) to `drover-relay`, a small service running as root.
+- `pf` rules (anchor `com.apple/drover`) hand outgoing UDP to public addresses on Discord's voice ports to
+  `drover-relay`, a small service running as root. That is ports 19294-19344 and 50000-50100, and up to 65535
+  for your user's programs.
 - For each new connection the relay looks up the real destination in pf's state table (`DIOCNATLOOK`). If the
   first packet is 74 bytes (Discord's voice IP discovery), it first sends `drover-packet.bin` (if present),
   then `0x00` and `0x01`, waits 50 ms, then sends the packet: the same as Drover on Windows.
