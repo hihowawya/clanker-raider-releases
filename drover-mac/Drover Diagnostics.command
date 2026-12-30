@@ -48,7 +48,7 @@ connection_test() {
 
 # Which programs use the internet the most?
 busiest_programs() {
-    nettop -P -x -L 2 -s 10 -J bytes_in,bytes_out 2>/dev/null | awk -F, '
+    nettop -P -n -L 2 -s 10 -J bytes_in,bytes_out 2>/dev/null | awk -F, '
         /bytes_in/ { n++; for (i = 1; i <= NF; i++) if ($i == "bytes_in") c = i; next }
         n == 1 { bytes_in[$(c-1)] = $c; bytes_out[$(c-1)] = $(c+1) }
         n == 2 { printf "%d kbit/s out, %d in: %s\n", ($(c+1) - bytes_out[$(c-1)]) / 1250, ($c - bytes_in[$(c-1)]) / 1250, $(c-1) }' |
