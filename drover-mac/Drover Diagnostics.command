@@ -137,10 +137,10 @@ judge_voice() {
 
 # Which programs use the internet the most?
 busiest_programs() {
-    nettop -P -n -L 2 -s 10 -J bytes_in,bytes_out 2>/dev/null | awk -F, '
+    nettop -P -n -L 2 -s 5 -J bytes_in,bytes_out 2>/dev/null | awk -F, '
         /bytes_in/ { n++; for (i = 1; i <= NF; i++) if ($i == "bytes_in") c = i; next }
         n == 1 { bytes_in[$(c-1)] = $c; bytes_out[$(c-1)] = $(c+1) }
-        n == 2 { printf "%d kbit/s out, %d in: %s\n", ($(c+1) - bytes_out[$(c-1)]) / 1250, ($c - bytes_in[$(c-1)]) / 1250, $(c-1) }' |
+        n == 2 { printf "%d kbit/s out, %d in: %s\n", ($(c+1) - bytes_out[$(c-1)]) / 625, ($c - bytes_in[$(c-1)]) / 625, $(c-1) }' |
         sort -rn | head -n 8
 }
 
@@ -218,7 +218,6 @@ echo "This takes about a minute. Stay in the voice channel${voice:+ and KEEP TAL
     system_profiler SPAirPortDataType 2>/dev/null |
         awk '/Other Local Wi-Fi Networks/ { exit } /PHY Mode|Channel:|Signal \/ Noise|Transmit Rate/'
     meanwhile=$(mktemp -d)
-    busiest_programs >"$meanwhile/programs" &
     load >"$meanwhile/load" &
     interface=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
     address=$(ipconfig getifaddr "$interface" 2>/dev/null)
@@ -230,7 +229,7 @@ echo "This takes about a minute. Stay in the voice channel${voice:+ and KEEP TAL
         judge_voice "$meanwhile/voice.pcap" "$address"
     fi
     echo; echo "-- programs that use the internet the most"
-    cat "$meanwhile/programs"
+    busiest_programs # not earlier: it can keep the Mac busy itself
     echo; echo "== Is the Mac overloaded?"
     cat "$meanwhile/load"
     rm -rf "$meanwhile"
