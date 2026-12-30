@@ -41,7 +41,8 @@ To update, run the new version's installer, then leave the voice channel and joi
 To remove everything, run the installer and click **Uninstall**.
 
 If voice cuts out, join a voice channel and run **Drover Diagnostics.command**. It checks where packets get lost and
-saves a report on the Desktop.
+saves a report on the Desktop. If others hear you lag, run it in Terminal with `--voice` and keep talking: then it also
+measures whether your voice leaves the Mac on time. That needs your Mac password.
 
 ## The voice fix: drover-relay
 

@@ -19,6 +19,10 @@ jobs:
         run: make -C drover-mac test
       - name: Test the relay in both modes
         run: sudo python3 drover-mac/tests/relay_test.py drover-mac/build/drover-relay
+      - name: Test how the diagnostics judge a voice
+        run: |
+          command -v tcpdump >/dev/null || sudo apt-get install -y tcpdump
+          sudo bash drover-mac/tests/voice_check_test.sh
 
   macos:
     strategy:
@@ -61,9 +65,13 @@ jobs:
       - name: Test installer and launcher
         run: bash drover-mac/tests/mac_install_test.sh
       - name: Try the diagnostics
+        if: ${{ !cancelled() }}
         run: |
           mkdir -p ~/Desktop
-          bash "drover-mac/Drover Diagnostics.command"
+          bash "drover-mac/Drover Diagnostics.command" --voice
+      - name: Test how the diagnostics judge a voice
+        if: ${{ !cancelled() }}
+        run: sudo bash drover-mac/tests/voice_check_test.sh
       - name: Is dist/Drover-macOS.zip this version?
         run: |
           unzip -q drover-mac/dist/Drover-macOS.zip -d "$RUNNER_TEMP/dist"

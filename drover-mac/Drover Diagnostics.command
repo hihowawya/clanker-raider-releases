@@ -4,6 +4,9 @@
 #
 # Best used like this: join a voice channel, wait until it fails or cuts out, then
 # run this and stay in the channel until it is done.
+#
+# With --voice it also measures whether your voice leaves the Mac on time. That needs
+# your Mac password, because only an administrator can look at the network's packets.
 
 SUPPORT="$HOME/Library/Application Support/Drover"
 OUT="$HOME/Desktop/drover-report.txt"
@@ -46,6 +49,92 @@ connection_test() {
     rm -rf "$dir"
 }
 
+# Notes the first 96 bytes of the call's packets for 30 seconds. The sound in them is encrypted.
+record_voice() {
+    local ports="portrange 19294-19344" more="portrange 50000-65535"
+    sudo -n bash -c 'tcpdump -i "$1" -n -s 96 -w "$2" "$3" & sleep 30; kill $!; wait' - "$1" "$3" \
+        "udp and ((src host $2 and (dst $ports or dst $more)) or (dst host $2 and (src $ports or src $more)))" 2>&1 |
+        grep -i 'dropped by kernel\|denied\|error\|permitted'
+}
+
+# Every packet says when its sound was recorded. Compared with when it was sent, that shows
+# whether the Mac falls behind: then packets leave late and all at once.
+judge_voice() {
+    tcpdump -r "$1" -n -tt -x 2>/dev/null | awk -v me="$2" '
+        function hex(s,    i, n) {
+            for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+            return n
+        }
+        function packet(    p, k, i, d, step) {
+            p = substr(data, (hex(substr(data, 2, 1)) * 4 + 8) * 2 + 1)
+            data = ""
+            if (size == 8) { # Discord pings its server
+                k = substr(p, 9, 8)
+                if (mine) { asked[k] = now; pings++ }
+                else if (k in asked) {
+                    d = (now - asked[k]) * 1000; delete asked[k]
+                    pongs++; pong_sum += d; if (d > pong_worst) pong_worst = d
+                }
+                return
+            }
+            if (p !~ /^[89ab].[7f]8/) return # not sound
+            k = mine ? "me" : substr(p, 17, 8)
+            if (!(k in count)) names[++people] = k
+            i = ++count[k]
+            step = hex(substr(p, 9, 8)) - stamp[k]
+            if (step > 2147483648) step -= 4294967296
+            if (step < -2147483648) step += 4294967296
+            d = (now - when[k]) * 1000 - step / 48
+            if (i == 1 || d > 1000 || d < -1000) { part[k]++; behind[k] = 0 }
+            else behind[k] += d
+            stamp[k] += step; when[k] = now
+            d = (hex(substr(p, 5, 4)) - place[k] % 65536 + 98304) % 65536 - 32768
+            if (i == 1 || d > 1000 || d < -1000) { # the numbers start over
+                if (i > 1) lost[k] += high[k] - low[k] + 1
+                place[k] = low[k] = high[k] = 65536 + hex(substr(p, 5, 4))
+            } else place[k] += d
+            if (place[k] > high[k]) high[k] = place[k]
+            if (place[k] < low[k]) low[k] = place[k]
+            at[k, i] = behind[k]; in_part[k, i] = part[k]
+        }
+        function judge(k,    i, j, best) { # how much later than the best packet of the next second?
+            lost[k] += high[k] - low[k] + 1 - count[k]
+            for (i = 1; i <= count[k]; i++) {
+                best = at[k, i]
+                for (j = i + 1; j <= count[k] && j <= i + 50 && in_part[k, j] == in_part[k, i]; j++)
+                    if (at[k, j] < best) best = at[k, j]
+                if (at[k, i] - best > worst[k]) worst[k] = at[k, i] - best
+                if (at[k, i] - best > 60) late[k]++
+                else if (i > 1 && in_part[k, i] == in_part[k, i - 1] && at[k, i] - at[k, i - 1] > 60) breaks[k]++
+            }
+        }
+        /^[0-9]/ {
+            if (data != "") packet()
+            now = $1; mine = index($3, me ".") == 1; size = $NF
+            next
+        }
+        /0x00[0-3]0:/ { for (i = 2; i <= NF; i++) data = data $i }
+        END {
+            if (data != "") packet()
+            for (i = 1; i <= people; i++) {
+                k = names[i]; judge(k)
+                if (k == "me") continue
+                others++; n += count[k]; gone += lost[k]; behind_time += late[k]
+                if (worst[k] > others_worst) others_worst = worst[k]
+            }
+            if (count["me"] < 100) print "your voice:      only " count["me"] + 0 " packets, too few to judge. Talk while this runs."
+            else printf "your voice:      %d packets sent, %d missing, up to %d ms late, %d more than 60 ms late, %d short pauses\n",
+                count["me"], lost["me"], worst["me"], late["me"], breaks["me"]
+            if (others) printf "other voices:    %d people, %d packets, %d lost, up to %d ms late, %d more than 60 ms late\n",
+                others, n, gone, others_worst, behind_time
+            if (pongs) printf "voice server:    answers after %d ms on average, %d ms at worst, %d of %d pings unanswered\n",
+                pong_sum / pongs, pong_worst, pings - pongs, pings
+            if (count["me"] >= 100) print "result:          " (worst["me"] > 150 || late["me"] > count["me"] / 50 ? \
+                "YOUR VOICE LEAVES THE MAC TOO LATE. The Mac is too busy, or its Wi-Fi is too weak." : \
+                "your voice leaves the Mac on time.")
+        }'
+}
+
 # Which programs use the internet the most?
 busiest_programs() {
     nettop -P -n -L 2 -s 10 -J bytes_in,bytes_out 2>/dev/null | awk -F, '
@@ -83,7 +172,12 @@ load() {
         awk '/^Processes:/ { n++ } n == 2 && (/^Load Avg|^CPU usage|^PhysMem/ || table); n == 2 && /^PID/ { print; table = 1 }'
 }
 
-echo "This takes about a minute. If voice cuts out, stay in the voice channel meanwhile."
+voice=
+if [ "${1:-}" = --voice ]; then
+    echo "Type your Mac password to measure your voice, too. You will not see it while you type."
+    if sudo -v; then voice=1; else echo "The report will not include your voice."; fi
+fi
+echo "This takes about a minute. Stay in the voice channel${voice:+ and KEEP TALKING until this is done}."
 
 {
     echo "== Mac"
@@ -126,7 +220,15 @@ echo "This takes about a minute. If voice cuts out, stay in the voice channel me
     meanwhile=$(mktemp -d)
     busiest_programs >"$meanwhile/programs" &
     load >"$meanwhile/load" &
+    interface=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
+    address=$(ipconfig getifaddr "$interface" 2>/dev/null)
+    [ -n "$voice" ] && record_voice "$interface" "$address" "$meanwhile/voice.pcap" >"$meanwhile/voice" &
     connection_test
+    if [ -n "$voice" ]; then
+        echo; echo "-- your voice on the way out"
+        cat "$meanwhile/voice"
+        judge_voice "$meanwhile/voice.pcap" "$address"
+    fi
     echo; echo "-- programs that use the internet the most"
     cat "$meanwhile/programs"
     echo; echo "== Is the Mac overloaded?"
@@ -160,5 +262,6 @@ echo "This takes about a minute. If voice cuts out, stay in the voice channel me
 
 cat "$OUT"
 echo
+[ -n "$voice" ] && grep '^result: ' "$OUT"
 echo "Saved to $OUT"
 pbcopy <"$OUT" 2>/dev/null && echo "It is copied, too: you can paste it into the chat with Cmd+V."
