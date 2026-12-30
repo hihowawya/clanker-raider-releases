@@ -10,28 +10,77 @@ OUT="$HOME/Desktop/drover-report.txt"
 RELAY_LOG=/Library/Logs/Drover/drover-relay.log
 hide() { sed -E 's#(://[^:/@ ]*:)[^ ]*@#\1***@#g'; }
 
+# Packets and bytes in and out of an interface so far
+traffic() { netstat -bn -I "$1" 2>/dev/null | awk '/<Link#/ { print $(NF-6), $(NF-4), $(NF-3), $(NF-1); exit }'; }
+
 # Where do packets get lost: on the way to the router, on the internet, or on the
 # way to the voice server? Five pings a second to each of them, for 30 seconds.
+# lo0 is busy if calls pass through the relay instead of going directly.
 connection_test() {
-    local dir name host router voice
+    local dir name host router voice interface before before_lo start
     dir=$(mktemp -d)
     router=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+    interface=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
+    echo "internet through ${interface:-?}, VPN: $(ifconfig 2>/dev/null |
+        awk '/^[a-z]/ { i = $1 } /inet / && i ~ /^(utun|ipsec|ppp)/ { print i; n++ } END { if (!n) print "none" }' | xargs)"
+    before=$(traffic "$interface") before_lo=$(traffic lo0) start=$SECONDS
     voice=$(sed -n 's/.*\] voice .* -> \([0-9.]*\):.*/\1/p' "$RELAY_LOG" 2>/dev/null | tail -n 1)
     for name in "router $router" "internet 1.1.1.1" "voice-server $voice"; do
         host=${name#* }
         [ -n "$host" ] && ping -n -i 0.2 -c 150 "$host" >"$dir/${name%% *}" 2>&1 &
     done
     wait
+    for name in "$interface $before $(traffic "$interface")" "lo0 $before_lo $(traffic lo0)"; do
+        echo "$name" | awk -v t=$((SECONDS - start)) 'NF == 9 && t { printf "%-13s %d packets/s in, %d out, %d kbit/s in, %d out\n",
+            $1, ($6 - $2) / t, ($8 - $4) / t, ($7 - $3) / t / 125, ($9 - $5) / t / 125 }'
+    done
     for name in router internet voice-server; do
         [ -f "$dir/$name" ] && printf '%-13s ' "$name" && awk '
             /timeout/ { lost++; if (++run > worst) worst = run }
-            /time=/ { run = 0; answers++; split($0, a, "time="); if (a[2] + 0 > slowest) slowest = a[2] + 0
+            /time=/ { run = 0; answers++; split($0, a, "time="); sum += a[2]; if (a[2] + 0 > slowest) slowest = a[2] + 0
                       if (a[2] + 0 > 100) late++ }
             END { if (!answers) print "does not answer pings (some never do)"
-                  else printf "%d of 150 lost, longest outage %.1f s, slowest answer %.0f ms, %d over 100 ms\n",
-                      lost, worst * 0.2, slowest, late }' "$dir/$name"
+                  else printf "%d of 150 lost, longest outage %.1f s, answers after %.0f ms on average, %.0f ms at worst, %d over 100 ms\n",
+                      lost, worst * 0.2, sum / answers, slowest, late }' "$dir/$name"
     done
     rm -rf "$dir"
+}
+
+# Which programs use the internet the most?
+busiest_programs() {
+    nettop -P -x -L 2 -s 10 -J bytes_in,bytes_out 2>/dev/null | awk -F, '
+        /bytes_in/ { n++; for (i = 1; i <= NF; i++) if ($i == "bytes_in") c = i; next }
+        n == 1 { bytes_in[$(c-1)] = $c; bytes_out[$(c-1)] = $(c+1) }
+        n == 2 { printf "%d kbit/s out, %d in: %s\n", ($(c+1) - bytes_out[$(c-1)]) / 1250, ($c - bytes_in[$(c-1)]) / 1250, $(c-1) }' |
+        sort -rn | head -n 8
+}
+
+# Bluetooth microphones sound worse and add a delay. Names of personal devices stay out of the report.
+sound_devices() {
+    system_profiler SPAudioDataType 2>/dev/null | awk '
+        function show() {
+            if (transport !~ /Built-in|USB|Virtual|HDMI|DisplayPort/) name = "(name hidden)"
+            if (transport != "") print name ", " transport ", " rate " Hz" mic use
+            transport = rate = mic = use = ""
+        }
+        /^        [^ ].*:$/ { show(); name = $0; gsub(/^ +|:$/, "", name) }
+        /Default Input Device: Yes/ { use = use ", THE MICROPHONE IN USE" }
+        /Default Output Device: Yes/ { use = use ", THE SPEAKERS IN USE" }
+        /Input Channels:/ { mic = ", has a microphone" }
+        /Current SampleRate:/ { rate = $NF }
+        /Transport:/ { sub(/.*Transport: /, ""); transport = $0 }
+        END { show() }'
+}
+
+# Is the Mac too busy to send the voice in time?
+load() {
+    pmset -g batt 2>/dev/null | head -n 1
+    pmset -g 2>/dev/null | grep -i lowpowermode
+    pmset -g therm 2>/dev/null | grep -i 'limit\|level'
+    memory_pressure -Q 2>/dev/null | tail -n 1
+    sysctl -n vm.swapusage 2>/dev/null
+    top -l 2 -s 3 -n 10 -o cpu -stats pid,cpu,mem,command 2>/dev/null |
+        awk '/^Processes:/ { n++ } n == 2 && (/^Load Avg|^CPU usage|^PhysMem/ || table); n == 2 && /^PID/ { print; table = 1 }'
 }
 
 echo "This takes about a minute. If voice cuts out, stay in the voice channel meanwhile."
@@ -67,12 +116,25 @@ echo "This takes about a minute. If voice cuts out, stay in the voice channel me
     echo; echo "== Voice fix service (drover-relay)"
     if launchctl print system/local.drover.relay >/dev/null 2>&1; then echo "running"; else echo "NOT running"; fi
     "/Library/Application Support/Drover/drover-relay" --version 2>&1
-    tail -n 150 "$RELAY_LOG" 2>&1
+    ps -axo pcpu=,time=,etime=,comm= | awk '/drover-relay$/ { print "CPU " $1 "%, " $2 " of CPU time in " $3 }'
+    date "+now: %Y-%m-%d %H:%M:%S"
+    tail -n 400 "$RELAY_LOG" 2>&1
 
     echo; echo "== Connection"
     system_profiler SPAirPortDataType 2>/dev/null |
         awk '/Other Local Wi-Fi Networks/ { exit } /PHY Mode|Channel:|Signal \/ Noise|Transmit Rate/'
+    meanwhile=$(mktemp -d)
+    busiest_programs >"$meanwhile/programs" &
+    load >"$meanwhile/load" &
     connection_test
+    echo; echo "-- programs that use the internet the most"
+    cat "$meanwhile/programs"
+    echo; echo "== Is the Mac overloaded?"
+    cat "$meanwhile/load"
+    rm -rf "$meanwhile"
+
+    echo; echo "== Sound devices"
+    sound_devices
 
     echo; echo "== Running Discord processes"
     ps -axww -o pid=,command= | grep -i '[d]iscord' | hide | cut -c1-400
@@ -99,3 +161,4 @@ echo "This takes about a minute. If voice cuts out, stay in the voice channel me
 cat "$OUT"
 echo
 echo "Saved to $OUT"
+pbcopy <"$OUT" 2>/dev/null && echo "It is copied, too: you can paste it into the chat with Cmd+V."
